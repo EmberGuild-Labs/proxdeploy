@@ -301,6 +301,43 @@ twenty services and running twenty-five. Resume restores the real config and
 starts the process again. If nginx rejects either config, the change is rolled
 back automatically.
 
+### Health monitor and alerts
+
+A background thread checks every site over HTTPS every 5 minutes, the way a
+visitor reaches it, so the whole chain is tested: DNS, Cloudflare, the tunnel,
+nginx and the app. Any answer below 500 counts as up; a paused site is expected
+to answer 503 and is never alerted on. Every 6 hours it also records:
+
+- **Visitor encryption:** the TLS 1.3 key exchange Cloudflare's edge
+  negotiates. `X25519MLKEM768` means post-quantum hybrid; anything else is
+  classical only. This needs OpenSSL 3.5 or newer on the machine (Debian 13
+  has it); with an older OpenSSL it shows as unknown rather than guessing.
+- **Certificate:** days until the certificate the edge serves expires.
+- **Tunnel:** whether this machine's `cloudflared` config sets
+  `post-quantum: true`, and which protocol it uses. Worker nodes don't report
+  this yet.
+
+The dashboard shows a **Health** tile with the totals, a red **Down** badge
+on any row that isn't answering, and the details in each site's sheet. Down
+sites and certificates under 14 days count toward **Needs attention**.
+
+**Alerts** are sent when a site fails two checks in a row, when it recovers,
+and when a certificate drops under 14 days. Only sites whose status is
+*online* alert; paused sites and failed deploys don't. When more than half
+the sites go down in one pass you get a single message, since that usually
+means the machine, its network or its tunnel is the problem. An alert that
+fails to send is retried on the next pass. Set one or both in `.env`:
+
+```
+NTFY_URL=https://ntfy.sh/<a-long-random-topic>   # push to your phone with the ntfy app
+ALERT_WEBHOOK_URL=<Discord or Slack incoming webhook URL>
+```
+
+then use **Send test alert** on the Health tile. With neither set, alerts are
+still written to `logs/_monitor.log`. Results survive restarts in
+`monitor_state.json`, so a restart doesn't re-send an alert. The monitor runs
+inside the dashboard process; set `MONITOR=0` to turn it off.
+
 ### Converting sites
 
 None of these re-clone or move a single file — they only rewrite nginx configs
@@ -334,6 +371,18 @@ commented version.
 | `PORT` | no | Dashboard port. Default `2096` |
 | `BIND` | no | Dashboard bind address. Default `127.0.0.1` — leave it |
 | `LOCAL_LABEL` | no | What the dashboard calls this machine. Default `This Pi` |
+| `NTFY_URL` | no | ntfy topic URL for alerts, e.g. `https://ntfy.sh/<topic>` |
+| `NTFY_TOKEN` | no | Access token, if the ntfy topic is protected |
+| `ALERT_WEBHOOK_URL` | no | Discord or Slack incoming webhook for alerts |
+| `MONITOR` | no | `0` turns the health monitor off. Default on |
+| `MONITOR_INTERVAL` | no | Seconds between uptime checks. Default `300` |
+| `MONITOR_TLS_INTERVAL` | no | Seconds between encryption and certificate checks. Default `21600` |
+| `MONITOR_DOWN_AFTER` | no | Failed checks in a row before a down alert. Default `2` |
+| `MONITOR_CERT_WARN_DAYS` | no | Warn when a certificate has fewer days left. Default `14` |
+| `AUTH_IP_MAX_FAILURES` | no | Failed logins or API keys per IP before a lockout. Default `5` |
+| `AUTH_GLOBAL_MAX_FAILURES` | no | Failed attempts from everyone before login locks for new addresses. Default `100` |
+| `MONITOR_STARTUP_DELAY` | no | Seconds to wait after start before the first check. Default `60` |
+| `AUTH_WINDOW_SECONDS` | no | Window for both limits, and the lockout length. Default `900` |
 | `DOMAIN_<NAME>_TOKEN` | no | Cloudflare token for a domain in a *different* account, e.g. `DOMAIN_EXAMPLE_NET_TOKEN` |
 | `DOMAIN_<NAME>_TUNNEL` | with the above | A tunnel in that other account — a tunnel only routes zones in its own account |
 
@@ -382,6 +431,8 @@ session.
 ```
 proxdeploy/
 ├── app.py                  Flask backend — all deploy/update/delete/log logic
+├── monitor.py              Background uptime, encryption and certificate checks + alerts
+├── ratelimit.py            Brute-force limits for the login form and the API key
 ├── requirements.txt        Python dependencies (flask, bcrypt, requests)
 ├── proxdeploy.service      systemd unit (setup.sh writes one for your user)
 ├── proxdeploy-ingress      Root helper that adds a domain to the tunnel config
@@ -400,7 +451,8 @@ proxdeploy/
 │   └── SECURITY.md         Threat model and hardening notes
 ├── logs/                   Per-site log files      (created at runtime)
 ├── services/               Reserved                (created at runtime)
-└── config.json             Service registry + password hash (created at runtime)
+├── config.json             Service registry + password hash (created at runtime)
+└── monitor_state.json      Last health results and sent alerts (created at runtime)
 ```
 
 `config.json` and `logs/` are **runtime state**, not source. Both are
@@ -529,6 +581,16 @@ internet. The headlines:
 - The dashboard sits behind the Cloudflare proxy; your IP is never exposed
 - Password is set by `setup.sh` (or `./setup.sh --password`), bcrypt-hashed, and stored in `config.json`
 - API keys are compared with `secrets.compare_digest` (constant-time)
+- Failed logins and wrong API keys are rate limited: 5 per client in 15
+  minutes (IPv6 counted per /64), then that client gets HTTP 429 until the
+  window clears. 100 failures from everyone together lock password login for
+  new addresses, which stops an attacker who rotates IPs without locking you
+  out: addresses that have logged in before, and the CLI on the machine
+  itself, are exempt. A correct API key is never limited. Attempts are
+  reserved before the password check, so parallel bursts count too, and at
+  most two bcrypt checks run at once. The visitor's IP comes from
+  `CF-Connecting-IP`, trusted only from loopback. Failures are logged to
+  `logs/_security.log`
 - The sudoers rule is scoped to the specific commands ProxDeploy needs
 - The public status endpoint is opt-in per site and 404s when unconfigured
 
@@ -538,6 +600,16 @@ dashboard password or the API key can run code on your machine. Treat both like
 root credentials.
 
 ## Changelog
+
+### December 2026
+- **Health monitor.** Every site is checked over HTTPS every 5 minutes. The
+  dashboard gets a Health tile, a Down badge on failing rows, and per-site
+  details: uptime, whether visitors get post-quantum encryption, certificate
+  expiry and whether the tunnel enforces post-quantum. See
+  [Health monitor and alerts](#health-monitor-and-alerts).
+- **Alerts** for down, recovered and expiring certificates, to ntfy and/or a
+  Discord or Slack webhook. Off until you set `NTFY_URL` or `ALERT_WEBHOOK_URL`.
+- **Rate limiting** on the login form and the `X-API-Key` header.
 
 ### October 2026
 - **Setup from a bare Pi.** `setup.sh` now installs nginx and cloudflared,
