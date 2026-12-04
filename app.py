@@ -13,6 +13,9 @@ from flask import Flask, render_template, request, jsonify, session, redirect, u
 from functools import wraps
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import ratelimit
+import monitor
+
 app = Flask(__name__)
 # Prefix-aware: when nginx mounts the dashboard under a path such as /deploy/
 # it sends X-Forwarded-Prefix, and url_for/redirects pick it up automatically.
@@ -252,7 +255,10 @@ def save_config(cfg):
     # Atomic write: never leave a half-written config.json if we crash mid-save
     with config_lock:
         tmp = CONFIG_FILE + ".tmp"
-        with open(tmp, "w") as f:
+        # Owner-only: config.json holds the dashboard's bcrypt password hash.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)   # O_CREAT's mode is ignored if tmp already existed
+        with os.fdopen(fd, "w") as f:
             json.dump(cfg, f, indent=2)
         os.replace(tmp, CONFIG_FILE)
 
@@ -886,13 +892,23 @@ def cleanup_stale_statuses():
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        # API key auth: constant-time comparison prevents timing attacks
+        # API key auth: constant-time comparison prevents timing attacks.
+        # A wrong key counts toward the same brute-force limit as the login.
+        # The right key always works: it's high-entropy, so limiting it adds
+        # nothing and could only lock the owner out.
         incoming = request.headers.get("X-API-Key", "")
-        if API_KEY and incoming and secrets.compare_digest(incoming, API_KEY):
+        if incoming and API_KEY and secrets.compare_digest(incoming, API_KEY):
             return f(*args, **kwargs)
-        # Session auth (browser dashboard — unchanged)
+        # Session auth (browser dashboard)
         if session.get("logged_in"):
             return f(*args, **kwargs)
+        if incoming:
+            token, wait = ratelimit.acquire(request)   # counts this wrong key
+            if not token:
+                resp = jsonify({"ok": False, "error": f"Too many failed attempts. Try again in {ratelimit.fmt_wait(wait)}."})
+                resp.headers["Retry-After"] = str(wait)
+                return resp, 429
+            log("_security", f"Rejected API key from {ratelimit.client_ip(request)} on {request.path}", "WARN")
         # Return JSON for /api/* so callers get a parseable error
         if request.path.startswith("/api/"):
             return jsonify({"ok": False, "error": "Unauthorized"}), 401
@@ -941,6 +957,14 @@ def login():
     nxt = safe_next(request.values.get("next"))
 
     if request.method == "POST":
+        token, wait = ratelimit.acquire(request)
+        if not token:
+            error = f"Too many failed attempts. Try again in {ratelimit.fmt_wait(wait)}."
+            resp = app.make_response((render_template("login.html", error=error,
+                                      first_time=False, next=nxt), 429))
+            resp.headers["Retry-After"] = str(wait)
+            return resp
+
         pw = request.form.get("password", "").encode()
         stored = cfg.get("password_hash")
 
@@ -952,13 +976,21 @@ def login():
                 hashed = bcrypt.hashpw(pw, bcrypt.gensalt()).decode()
                 cfg["password_hash"] = hashed
                 save_config(cfg)
+                ratelimit.success(token)
                 session["logged_in"] = True
                 return redirect(nxt or url_for("index"))
-        elif bcrypt.checkpw(pw, stored.encode()):
+        else:
+            with ratelimit.bcrypt_gate:   # at most 2 bcrypt checks at once
+                good = bcrypt.checkpw(pw, stored.encode())
+        if stored and good:
+            ratelimit.success(token)
             session["logged_in"] = True
             return redirect(nxt or url_for("index"))
-        else:
-            error = "Incorrect password."
+        elif stored:
+            left = ratelimit.tries_left(request)
+            log("_security", f"Failed login from {ratelimit.client_ip(request)} ({left} tries left)", "WARN")
+            error = ("Incorrect password." if left else
+                     f"Incorrect password. Too many failed attempts: try again in {ratelimit.fmt_wait(ratelimit.WINDOW)}.")
 
     first_time = not cfg.get("password_hash")
     return render_template("login.html", error=error, first_time=first_time, next=nxt)
@@ -2205,6 +2237,60 @@ def sysinfo():
         "ram_percent":  ram_pct,
     })
 
+# ── Health monitor ────────────────────────────────────────────────────────────
+def monitor_targets():
+    """Every site the monitor should check, as a visitor would reach it."""
+    cfg = load_config()
+    return [{"key": key, "fqdn": svc_fqdn(key, svc), "status": svc.get("status", ""),
+             "node": svc_node(svc)}
+            for key, svc in cfg.get("services", {}).items()]
+
+def tunnel_settings(path):
+    """protocol / post-quantum from a cloudflared config.yml, without a YAML
+    dependency: both are plain top-level scalars."""
+    out = {"pq": None, "protocol": None}
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return out
+    m = re.search(r"^post-quantum:\s*(\S+)", text, re.M)
+    out["pq"] = bool(m and m.group(1).strip("'\"").lower() in ("true", "yes", "on"))
+    m = re.search(r"^protocol:\s*(\S+)", text, re.M)
+    out["protocol"] = m.group(1).strip("'\"") if m else "auto"
+    return out
+
+def monitor_tunnels():
+    """Tunnel post-quantum status per node. Only this machine's config can be
+    read; a remote node's tunnel is reported as unknown (None)."""
+    out = {}
+    for name, info in NODES.items():
+        out[name] = tunnel_settings(TUNNEL_CONFIG) if info["local"] else {"pq": None, "protocol": None}
+    return out
+
+@app.route("/api/health")
+@login_required
+def health():
+    return jsonify(monitor.snapshot())
+
+@app.route("/api/health/check", methods=["POST"])
+@login_required
+def health_check_now():
+    monitor.check_now()
+    return jsonify({"ok": True, "message": "Checking every site now. Results appear within a minute."})
+
+@app.route("/api/health/test-alert", methods=["POST"])
+@login_required
+def health_test_alert():
+    errors = monitor.send_test()
+    if errors:
+        return jsonify({"ok": False, "error": "; ".join(errors)})
+    return jsonify({"ok": True, "message": "Test alert sent."})
+
+def start_monitor():
+    if os.environ.get("MONITOR", "1") == "0":
+        return
+    monitor.start(monitor_targets, monitor_tunnels, log)
+
 # ── Restart ───────────────────────────────────────────────────────────────────
 @app.route("/api/restart", methods=["POST"])
 @login_required
@@ -2242,6 +2328,7 @@ if __name__ == "__main__":
     os.makedirs(LOG_DIR, exist_ok=True)
     os.makedirs(SERVICES_DIR, exist_ok=True)
     cleanup_stale_statuses()
+    start_monitor()
     # Loopback by default: cloudflared and nginx both reach the dashboard on
     # localhost, and nothing else on the LAN needs to. setup.sh writes PORT.
     app.run(host=os.environ.get("BIND", "127.0.0.1"),

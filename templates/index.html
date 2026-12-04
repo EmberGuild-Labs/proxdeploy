@@ -273,7 +273,7 @@ const store = {
 };
 
 const state = {
-  services: null, resources: {}, nodes: null, sys: null,
+  services: null, resources: {}, nodes: null, sys: null, health: null,
   view: store.get("view", "sites"), sort: store.get("sort", "alpha"),
   filter: "all", q: "", collapsed: new Set(store.get("collapsed", [])),
   site: null, log: { key: null, tab: "all", data: { all: [], errors: [] } },
@@ -298,8 +298,23 @@ const UNIT_RE = /^[A-Za-z0-9@_.\-]+$/;
 
 function needsAttention(k) {
   const s = svcOf(k), r = state.resources[k] || {};
-  return s.status === "error" || (s.service_name && r.unit_active === false && s.status !== "paused");
+  return s.status === "error" || (s.service_name && r.unit_active === false && s.status !== "paused")
+    || healthProblem(k) !== null;
 }
+
+// ── Health (uptime + security monitor) ────────────────────────────────────
+const CERT_WARN_DAYS = 14;
+const healthOf = k => ((state.health || {}).sites || {})[k] || null;
+// The one thing to say about a site's health in a row, or null if all is well.
+function healthProblem(k) {
+  const h = healthOf(k);
+  if (!h || svcOf(k).status === "paused") return null;
+  if (h.state === "down") return h.code != null ? `Down · HTTP ${h.code}` : `Down · ${h.error || "no answer"}`;
+  if (h.cert_error) return "Certificate problem";
+  if (h.cert_days != null && h.cert_days < CERT_WARN_DAYS) return `Certificate expires in ${h.cert_days} day${h.cert_days === 1 ? "" : "s"}`;
+  return null;
+}
+const groupLabel = g => !g ? "" : /MLKEM|Kyber/i.test(g) ? `Post-quantum (${g})` : `Classical only (${g})`;
 
 // ── Polling ───────────────────────────────────────────────────────────────
 async function pollStatus() {
@@ -319,6 +334,14 @@ async function pollSys() {
   const d = await api("api/sysinfo");
   if (d && d.ok !== false) { state.sys = d; renderFleet(); }
 }
+async function pollHealth() {
+  const d = await api("api/health");
+  if (d && d.ok !== false && d.sites) {
+    state.health = d;
+    renderFleet(); render();
+    if (state.site && $("#site-sheet").open) renderSite();
+  }
+}
 async function pollNodes() {
   if (!MULTI_NODE) return;
   const d = await api("api/nodes");
@@ -335,7 +358,7 @@ function tuneFastPoll() {
   if (anyBusy && !fastTimer) fastTimer = setInterval(pollStatus, 1500);
   if (!anyBusy && fastTimer) { clearInterval(fastTimer); fastTimer = null; }
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { pollStatus(); pollResources(); pollSys(); } });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { pollStatus(); pollResources(); pollSys(); pollHealth(); } });
 
 // ── Fleet tiles ───────────────────────────────────────────────────────────
 function renderFleet() {
@@ -370,8 +393,64 @@ function renderFleet() {
       ? `<a class="tile" href="${esc(n.dashboard)}" aria-label="${esc(n.label)} dashboard">${body}</a>`
       : `<div class="tile">${body}</div>`);
   }
+  tiles.push(healthTileHTML());
   patch($("#fleet"), tiles.join(""));
 }
+
+function healthTileHTML() {
+  const H = state.health;
+  const head = (st, sub) => `<div class="tile-head"><span class="dot ${st}"></span><span class="tile-name">Health</span><span class="tile-sub">${sub}</span></div>`;
+  if (!H || !H.checked_at) {
+    return `<div class="tile">${head("", H && H.running === false ? "Monitor off" : "First check running…")}
+      <p class="tile-note">Every site is checked over HTTPS every few minutes, the way a visitor reaches it.</p></div>`;
+  }
+  const keys = Object.keys(state.services || {}).filter(k => healthOf(k));
+  const live = keys.filter(k => svcOf(k).status !== "paused");
+  const down = live.filter(k => healthOf(k).state === "down");
+  const withGroup = live.filter(k => healthOf(k).edge_group);
+  const pq = withGroup.filter(k => healthOf(k).edge_pq);
+  // A site that is down already says so; don't count its failed TLS probe twice.
+  const certSoon = live.filter(k => { const h = healthOf(k); return h.state !== "down" && (h.cert_error || (h.cert_days != null && h.cert_days < CERT_WARN_DAYS)); });
+  const tun = Object.entries(H.tunnels || {});
+  const tunKnown = tun.filter(([, t]) => t.pq !== null);
+  const tunPQ = tunKnown.filter(([, t]) => t.pq);
+  const bad = s => `<b class="warn">${s}</b>`;
+  const rows = [
+    ["Up", down.length ? bad(`${live.length - down.length} of ${live.length}`) : `${live.length} of ${live.length}`],
+    down.length ? ["Down", bad(esc(down.map(fqdnOf).slice(0, 3).join(", ") + (down.length > 3 ? ` +${down.length - 3}` : "")))] : null,
+    ["Post-quantum edge", withGroup.length ? (pq.length === withGroup.length ? `${pq.length} of ${withGroup.length}` : bad(`${pq.length} of ${withGroup.length}`)) : "—"],
+    ["Tunnels", tunKnown.length ? (tunPQ.length === tunKnown.length ? `PQ enforced (${tunKnown.map(([n]) => esc(nodeLabel(n))).join(", ")})` : bad("PQ not enforced")) : "—"],
+    ["Certificates", certSoon.length ? bad(`${certSoon.length} need${certSoon.length === 1 ? "s" : ""} attention`) : `All over ${CERT_WARN_DAYS} days`],
+    ["Alerts", H.alerts_configured ? "On" : `<span class="muted">Not set up</span>`],
+  ].filter(Boolean);
+  return `<div class="tile">
+    ${head(down.length ? "s-error" : "s-online", `Checked ${esc(fmtAgo(H.checked_at))}`)}
+    <dl class="facts">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+    <div class="tile-actions">${hbtn("check", "Check now", "Checking", icon("restart"))}${hbtn("test", "Send test alert", "Sending", "",
+      H.alerts_configured ? "" : `title="Set NTFY_URL or ALERT_WEBHOOK_URL in .env first"`)}</div>
+  </div>`;
+}
+
+// Busy state lives in `state`, not the DOM: the tile re-renders while polling,
+// and data-fid lets patch() hand keyboard focus back to the same button.
+const hbusy = new Set();
+const hbtn = (act, label, busy, ico, extra = "") => hbusy.has(act)
+  ? `<button class="btn" data-hact="${act}" data-fid="health:${act}" disabled><span class="spin" aria-hidden="true"></span>${busy}…</button>`
+  : `<button class="btn" data-hact="${act}" data-fid="health:${act}" ${extra}>${ico}${label}</button>`;
+
+$("#fleet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-hact]");
+  if (!b || b.disabled) return;
+  const act = b.dataset.hact;
+  hbusy.add(act); renderFleet();
+  const r = await api(act === "check" ? "api/health/check" : "api/health/test-alert", {});
+  hbusy.delete(act); renderFleet();
+  toast(r.ok ? r.message : r.error, r.ok ? "ok" : "err");
+  if (act === "check" && r.ok) {
+    // A full pass takes a little while; refresh a few times while it runs.
+    for (const ms of [8000, 20000, 45000]) setTimeout(pollHealth, ms);
+  }
+});
 
 // ── Site list ─────────────────────────────────────────────────────────────
 function sortKeys(keys) {
@@ -413,13 +492,17 @@ function rowHTML(k) {
     if (r.disk_mb != null) bits.push(`<span>Disk <b>${fmtMB(r.disk_mb)}</b></span>`);
     const up = fmtUptime(r.uptime_s); if (up) bits.push(`<span>Up <b>${up}</b></span>`);
     if (s.service_name && r.unit_active === false && !paused) bits.unshift(`<span class="warn">App stopped</span>`);
+    const hp = healthProblem(k); if (hp) bits.unshift(`<span class="warn">${esc(hp)}</span>`);
     const exts = Object.keys(s.extensions || {});
     if (exts.length) bits.push(`<span>${exts.map(p => "/" + esc(p)).join(" ")}</span>`);
     meta = `<span class="repo">${esc(repoShort(s.repo_url)) || "—"}</span>${bits.length ? `<span class="res">${bits.join("")}</span>` : ""}`;
   }
-  return `<div class="row ${paused ? "paused" : ""} s-${esc(s.status)}" data-key="${esc(k)}">
+  // The monitor knows better than the stored status whether visitors get an answer.
+  const down = !paused && (healthOf(k) || {}).state === "down";
+  const shown = down ? "error" : s.status;
+  return `<div class="row ${paused ? "paused" : ""} s-${esc(shown)}" data-key="${esc(k)}">
     <div class="row-main">
-      <span class="dot" title="${esc(statusLabel(s.status))}"></span>
+      <span class="dot" title="${esc(down ? "Down" : statusLabel(s.status))}"></span>
       <div class="row-text">
         <button class="row-name" data-act="open" data-fid="open:${esc(k)}"><span>${esc(labelOf(k) || fqdnOf(k))}</span>${node}</button>
         <a class="row-url" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(fqdnOf(k))}">${esc(fqdnOf(k))}</a>
@@ -427,7 +510,7 @@ function rowHTML(k) {
     </div>
     <div class="row-meta">${meta}</div>
     <div class="row-actions">
-      ${badge(s.status)}
+      ${down ? `<span class="badge s-error"><span class="dot"></span>Down</span>` : badge(s.status)}
       ${s.redirect_to ? "" : `<button class="icon-btn" data-act="logs" data-fid="logs:${esc(k)}" aria-label="Logs for ${esc(fqdnOf(k))}" title="Logs">${icon("logs")}</button>`}
       <button class="icon-btn" data-act="menu" data-fid="menu:${esc(k)}" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for ${esc(fqdnOf(k))}">${icon("more")}</button>
     </div>
@@ -747,6 +830,25 @@ $("#site-sheet").addEventListener("close", () => { state.site = null; });
 
 function kv(label, value) { return value ? `<div class="item"><span class="grow s" style="white-space:normal">${esc(label)}</span><span class="t" style="text-align:right;overflow-wrap:anywhere">${value}</span></div>` : ""; }
 
+function healthFacts(k) {
+  const h = healthOf(k);
+  if (!h) return [kv("Uptime check", state.health ? "Not checked yet" : "")];
+  const warn = t => `<span style="color:var(--red)">${t}</span>`;
+  let up;
+  if (h.state === "paused") up = "Paused (answers 503, as expected)";
+  else if (h.state === "down") up = warn(`Down since ${esc(fmtAgo(h.since))} · ${esc(h.code != null ? "HTTP " + h.code : h.error || "no answer")}`);
+  else up = `Up · HTTP ${esc(h.code)} in ${esc(h.ms)} ms`;
+  up += ` <span class="muted">· checked ${esc(fmtAgo(h.checked_at))}</span>`;
+  const t = ((state.health || {}).tunnels || {})[nodeOf(k)];
+  const tunnel = !t || t.pq === null ? "Not reported by this machine"
+    : t.pq ? `Post-quantum enforced${t.protocol ? " · " + esc(t.protocol) : ""}` : warn(`Post-quantum not enforced${t.protocol ? " · " + esc(t.protocol) : ""}`);
+  const cert = h.cert_error ? warn(esc(h.cert_error))
+    : h.cert_days == null ? "" : h.cert_days < CERT_WARN_DAYS ? warn(`Expires ${esc(h.cert_expires)} (${h.cert_days} days)`)
+    : `Valid until ${esc(h.cert_expires)} (${h.cert_days} days)`;
+  const edge = h.edge_group ? (h.edge_pq ? esc(groupLabel(h.edge_group)) : warn(esc(groupLabel(h.edge_group)))) : "";
+  return [kv("Uptime check", up), kv("Visitor encryption", edge), kv("Certificate", cert), kv("Tunnel", tunnel)];
+}
+
 function renderSite(first) {
   const k = state.site, s = svcOf(k);
   if (!state.services[k]) { $("#site-sheet").close(); return; }
@@ -865,6 +967,7 @@ function renderSite(first) {
     redirect ? "" : kv("Resources", [r.cpu != null ? `CPU ${r.cpu.toFixed(1)}%` : "", r.ram_mb != null ? `RAM ${fmtMB(r.ram_mb)}` : "",
       r.disk_mb != null ? `Disk ${fmtMB(r.disk_mb)}` : "", up ? `up ${up}` : ""].filter(Boolean).join(" · ")),
     s.service_name && r.unit_active === false && !paused ? kv("App", `<span style="color:var(--red)">${esc(s.service_name)} is stopped</span>`) : "",
+    ...healthFacts(k),
   ].join(""));
 
   if ($("#s-exts")) {
@@ -1083,6 +1186,7 @@ every(4000, pollStatus);
 every(10000, pollResources);
 every(5000, pollSys);
 every(15000, pollNodes);
+every(30000, pollHealth);
 renderFleet();
 </script>
 </body>

@@ -270,6 +270,13 @@ a.tile:active { transform: scale(0.99); }
 .tile-head { display: flex; align-items: center; gap: 8px; }
 .tile-name { font-weight: 600; font-size: 15px; }
 .tile-sub { color: var(--label-2); font-size: 12.5px; margin-left: auto; white-space: nowrap; }
+.tile-note { margin: 0; color: var(--label-2); font-size: 12.5px; line-height: 1.45; }
+.tile-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0; font-size: 12.5px; }
+.facts dt { color: var(--label-2); font-weight: 500; }
+.facts dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.facts .warn { color: var(--red); font-weight: 600; }
+.muted { color: var(--label-3); }
 /* One grid for all rows so every bar starts and ends at the same x */
 .meters { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px 12px; font-size: 12.5px; }
 .meter { display: contents; }
