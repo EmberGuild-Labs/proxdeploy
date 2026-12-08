@@ -1167,6 +1167,8 @@ function renderSite(first) {
     redirect ? kv("Redirects to", esc(s.redirect_to) + (s.preserve_path ? " (keeps path)" : "")) :
       kv("Repository", s.repo_url ? `<a href="${esc(s.repo_url)}" target="_blank" rel="noopener">${esc(repoShort(s.repo_url))}</a>` : ""),
     redirect ? "" : kv("Type", s.port ? `App server on port ${esc(s.port)}` : "Static files"),
+    s.cache ? kv("Cloudflare cache", s.cache === "on" ? "On: Cloudflare serves copies, refreshed after every change"
+      : s.cache === "starting" ? "Checking…" : `Off: ${esc(s.cache)}`) : "",
     MULTI_NODE ? kv("Machine", esc(nodeLabel(nodeOf(k)))) : "",
     kv("Deployed", s.deployed_at ? esc(fmtAgo(s.deployed_at)) : ""),
     kv("Last updated", s.updated_at ? esc(fmtAgo(s.updated_at)) : ""),

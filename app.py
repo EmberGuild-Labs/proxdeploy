@@ -16,6 +16,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import ratelimit
 import monitor
 import pausepages
+import cfcache
 
 app = Flask(__name__)
 # Prefix-aware: when nginx mounts the dashboard under a path such as /deploy/
@@ -377,6 +378,8 @@ def node_api(node, method, path, payload=None, timeout=30):
         return False, f"Node '{node}' returned a non-JSON response (HTTP {r.status_code})."
     if isinstance(data, dict) and data.get("ok") is False:
         return False, data.get("error", "Unknown error from node.")
+    if method == "POST" and path in CONTENT_CHANGING and isinstance(payload, dict):
+        purge_site_cache(payload.get("key") or "")
     return True, data
 
 def mirror_log(name, line):
@@ -706,6 +709,7 @@ def _ext_location_blocks(extensions):
         alias {ext["web_root"]}/;
         index index.html index.htm;
         try_files $uri $uri/ =404;
+        add_header Cache-Control "{cfcache.CACHE_CONTROL}";
     }}""")
     return "".join(parts)
 
@@ -771,6 +775,7 @@ def write_nginx_config(key, fqdn, web_root, port=None, extensions=None, track_vi
 
     location / {{
         try_files $uri $uri/ =404;
+        add_header Cache-Control "{cfcache.CACHE_CONTROL}";
     }}
 
     # Allow file downloads
@@ -926,6 +931,8 @@ def remove_nginx_config(subdomain):
 
 def reload_nginx(name):
     ok, out = run_cmd("sudo nginx -t && sudo systemctl reload nginx", name=name)
+    if ok:
+        purge_site_cache(name)
     return ok, out
 
 def restart_cf_tunnel(name):
@@ -1598,6 +1605,74 @@ def resume():
     ok, msg = resume_site(subdomain)
     return jsonify({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
 
+# ── Cloudflare edge cache (see cfcache.py) ───────────────────────────────────
+CACHE_ON = os.environ.get("CF_CACHE", "1").strip() not in ("0", "false", "off", "no")
+CONTENT_CHANGING = {"/agent/deploy", "/agent/update", "/agent/delete", "/agent/pause", "/agent/resume"}
+CACHE_SYNC_EVERY = 600
+
+def cacheable(svc):
+    """Static files only: no app, no redirect, and no app mounted at a path
+    (the cache rule matches a whole hostname)."""
+    if svc.get("port") or svc.get("redirect_to"):
+        return False
+    return not any(ext.get("port") for ext in (svc.get("extensions") or {}).values())
+
+def cache_plan():
+    """{zone_id: (token, [hostnames])} for every configured domain."""
+    plan = {d: (z, domain_token(d), []) for d, z in DOMAINS.items()}
+    for key, svc in load_config().get("services", {}).items():
+        d = svc_domain(svc)
+        if d in plan and cacheable(svc):
+            plan[d][2].append(svc_fqdn(key, svc))
+    return {z: (tok, hosts) for d, (z, tok, hosts) in plan.items() if z and tok}
+
+def sync_cache_rules(force=False):
+    if not CACHE_ON:
+        return
+    for zone, (token, hosts) in cache_plan().items():
+        cfcache.sync_zone(zone, token, hosts, force=force)
+
+def purge_site_cache(key):
+    """Drop Cloudflare's copies of a site after it changed, in the background."""
+    if not CACHE_ON:
+        return
+    svc = load_config().get("services", {}).get(key)
+    if not svc or not cacheable(svc):
+        return
+    zone = DOMAINS.get(svc_domain(svc))
+    st = cfcache.status().get(zone)
+    if not zone or not st or not st.get("ok"):
+        return          # no rule there, so Cloudflare holds no HTML copy to drop
+    fqdn = svc_fqdn(key, svc)
+    def run():
+        ok, msg = cfcache.purge_host(zone, domain_token(svc_domain(svc)), fqdn)
+        if not ok:
+            log(key, f"Could not clear Cloudflare's cached copy: {msg}", "WARN")
+    threading.Thread(target=run, daemon=True).start()
+
+def site_cache_state(svc):
+    """What the dashboard shows for a site: on, off, or why not."""
+    if not cacheable(svc):
+        return None
+    if not CACHE_ON:
+        return "off (CF_CACHE=0)"
+    st = cfcache.status().get(DOMAINS.get(svc_domain(svc)))
+    if not st:
+        return "starting"
+    return "on" if st["ok"] else st["error"]
+
+@app.route("/api/cache/sync", methods=["POST"])
+@login_required
+def cache_sync_now():
+    """Re-apply the cache rules now (e.g. right after giving the token the
+    Cache Rules permission)."""
+    sync_cache_rules(force=True)
+    st = cfcache.status()
+    bad = [s["error"] for s in st.values() if not s["ok"]]
+    if bad:
+        return jsonify({"ok": False, "error": bad[0]})
+    return jsonify({"ok": True, "message": f"Cloudflare caches {sum(s['hosts'] for s in st.values())} static sites."})
+
 # ── Back-at timer ─────────────────────────────────────────────────────────────
 _retry_after = {}   # site -> monotonic time before which a failed resume isn't retried
 
@@ -1811,6 +1886,7 @@ def idle_setting():
 
 def _resume_timer_loop():
     next_idle = time.monotonic() + 60
+    next_cache = time.monotonic() + 30
     while True:
         try:
             resume_due_sites()
@@ -1823,6 +1899,12 @@ def _resume_timer_loop():
                     check_idle_sites()
             except Exception as e:
                 print(f"idle check: {e}", flush=True)
+        if time.monotonic() >= next_cache:
+            next_cache = time.monotonic() + CACHE_SYNC_EVERY
+            try:
+                sync_cache_rules()
+            except Exception as e:
+                print(f"cache sync: {e}", flush=True)
         time.sleep(20)
 
 def start_resume_timer():
@@ -2376,6 +2458,7 @@ def status():
         svc.setdefault("domain", svc_domain(svc))
         svc["fqdn"] = svc_fqdn(key, svc)
         svc["node"] = svc_node(svc)
+        svc["cache"] = site_cache_state(svc)
     return jsonify(services)
 
 @app.route("/api/public/status")
