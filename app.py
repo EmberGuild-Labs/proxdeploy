@@ -844,7 +844,7 @@ def write_site_config(key, svc):
 def pause_page_path(key):
     return os.path.join(PAUSE_DIR, f"{key}.html")
 
-def paused_vhost(fqdn, status, page_path, direct_port=None):
+def paused_vhost(fqdn, status, page_path, direct_port=None, direct_any=False):
     """nginx config for a paused site: every request gets `status` and the page.
 
     The page is a file (not an inline `return` string), so nothing a user types
@@ -852,7 +852,11 @@ def paused_vhost(fqdn, status, page_path, direct_port=None):
     rule skips nginx and goes straight to the app on this port, so nginx also
     answers there while the (stopped) app isn't using it."""
     retry = "\n        add_header Retry-After 3600 always;" if status == 503 else ""
-    direct = f"\n    listen 127.0.0.1:{int(direct_port)};" if direct_port else ""
+    # direct_any: the port was nginx's own (an imported site's `listen 8083`).
+    # nginx can't bind 127.0.0.1:P next to its existing *:P socket on reload
+    # (the reload "succeeds" and keeps the old config), so reuse the same form.
+    addr = "" if direct_any else "127.0.0.1:"
+    direct = f"\n    listen {addr}{int(direct_port)};" if direct_port else ""
     return f"""server {{
     listen 80;{direct}
     server_name {fqdn};
@@ -898,7 +902,7 @@ def render_pause_page(opts, fqdn, preview=False):
         wake = base + "api/public/wake" if base else None
     return pausepages.render(opts, fqdn, preview=preview, wake_url=wake)
 
-def write_paused_config(key, fqdn, opts=None, direct_port=None):
+def write_paused_config(key, fqdn, opts=None, direct_port=None, direct_any=False):
     """Swap the site's nginx config for its paused page (see pausepages.py)."""
     status, html = render_pause_page(opts, fqdn)
     try:
@@ -914,7 +918,7 @@ def write_paused_config(key, fqdn, opts=None, direct_port=None):
                       f"sudo install -d -o $USER -m 755 {PAUSE_DIR}")
     cfg_path = f"{NGINX_SITES}/{key}"
     with open(cfg_path, "w") as f:
-        f.write(paused_vhost(fqdn, status, path, direct_port))
+        f.write(paused_vhost(fqdn, status, path, direct_port, direct_any))
     link = f"{NGINX_ENABLED}/{key}"
     if not os.path.lexists(link):
         os.symlink(cfg_path, link)
@@ -1694,7 +1698,7 @@ def do_pause(data, idle=False):
     def roll_back():
         try:
             if already:      # put the previous page back
-                write_paused_config(subdomain, fqdn, svc.get("pause_page"), direct)
+                write_paused_config(subdomain, fqdn, svc.get("pause_page"), direct, bool(svc.get("adopted")))
             else:
                 write_site_config(subdomain, svc)
                 remove_pause_page(subdomain)
@@ -1705,7 +1709,7 @@ def do_pause(data, idle=False):
             log(subdomain, f"Rollback failed: {e}", "ERROR")
 
     try:
-        write_paused_config(subdomain, fqdn, opts, direct)
+        write_paused_config(subdomain, fqdn, opts, direct, bool(svc.get("adopted")))
     except Exception as e:
         log(subdomain, f"Failed to write paused config: {e}", "ERROR")
         roll_back()
