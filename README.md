@@ -330,6 +330,29 @@ starting the app, so the port is free again. The response says when this happens
 | `not-found` | 404 | Nothing here | Act as if nothing is at the address |
 | `gone` | 410 | This site has closed | Closed for good; pair with `--link` to where it went |
 
+**Choosing the look.** Any page can wear any theme (`--theme`, or **Look** in the
+pause sheet). The page still decides the words and the HTTP status.
+
+| Theme (`--theme`) | Look | Pairs well with |
+|---|---|---|
+| `classic` (default) | Flat background, gradient headline, one accent dot. Light and dark. | Anything |
+| `terminal` | A shell session: `curl -I`, the status code, `cat notice.txt`, a blinking cursor. Dark. | Maintenance, Updating |
+| `night-sky` | Stars, a crescent moon, a shooting star, "Wakes up" with a countdown. Dark. | Sleeping |
+| `standby` | A retro TV test card with colour bars and "Please stand by" ("Error 404" on 404s). Dark. | Updating, Maintenance |
+| `countdown` | Big flip-clock cards ticking down to the resume time, or the status code without one. Light and dark. | Coming soon, timed pauses |
+| `blueprint` | A technical drawing on a blue grid with a dimension line, a title block and a rubber stamp ("Under revision", "Void"...). Dark. | Maintenance, Gone |
+| `glitch` | The status code with an RGB split that glitches on load, then settles. Dark. | Not found, Gone |
+
+```bash
+proxdeploy pause blog --page sleeping --theme night-sky --until "2027-01-05 09:00"
+proxdeploy pause blog --theme terminal          # on a paused site: change only the look
+```
+
+Every theme is self-contained (no outside requests), readable at 320px wide, keeps
+text contrast at 4.5:1 or better, and stops its motion for visitors who ask for
+reduced motion and in the dashboard preview. Themes are files in `pause_themes/`;
+[pause_themes/README.md](pause_themes/README.md) describes how to add one.
+
 `moved` is for telling people where a site went. For a permanent move that search
 engines should follow, add a redirect in the dashboard instead.
 
@@ -519,6 +542,7 @@ proxdeploy/
 ├── monitor.py              Background uptime, encryption and certificate checks + alerts
 ├── ratelimit.py            Brute-force limits for the login form and the API key
 ├── pausepages.py           The paused-page library: validation and rendering
+├── pause_themes/           One Jinja file per paused-page theme, plus base.html
 ├── requirements.txt        Python dependencies (flask, bcrypt, requests)
 ├── proxdeploy.service      systemd unit (setup.sh writes one for your user)
 ├── proxdeploy-ingress      Root helper that adds a domain to the tunnel config
@@ -688,6 +712,9 @@ root credentials.
 ## Changelog
 
 ### December 2026
+- **Themes for paused pages.** Classic (the existing look) plus Terminal, Night
+  sky, Stand by, Countdown, Blueprint and Glitch. `--theme` in the CLI, **Look**
+  in the pause sheet with the live preview. Themes live in `pause_themes/`.
 - **Timed pauses, more pages, tunnel-direct sites.** `pause --until 2h` (or
   "Resume automatically" in the sheet) resumes the site by itself; the page shows
   a live countdown in the visitor's time zone and reloads itself when the site is
