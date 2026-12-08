@@ -1392,7 +1392,7 @@ def pause_preview():
     key = (data.get("subdomain") or "").strip().lower()
     svc = load_config().get("services", {}).get(key) if valid_subdomain(key) else None
     fqdn = svc_fqdn(key, svc) if svc else "example.com"
-    status, html = pausepages.render(opts, fqdn)
+    status, html = pausepages.render(opts, fqdn, animate=False)
     return jsonify({"ok": True, "status": status, "html": html})
 
 @app.route("/api/resume", methods=["POST"])

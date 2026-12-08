@@ -51,7 +51,7 @@ Browser / CLI
 | **Path extensions** | Mount a second repo at `site.example.com/blog/` |
 | **Redirects** | A "site" that is just a 301 to somewhere else |
 | **Convert without re-uploading** | Rename a site, move it to another domain, or turn it into a path extension — files never move |
-| **Pause / resume** | Swap a site for a lightweight "paused" page and stop its process to free RAM |
+| **Pause / resume** | Swap a site for a page you choose (paused, maintenance, coming soon, 404, 410) with your own wording, and stop its process to free RAM |
 | **Nested sites** | Deploy `api.blog.example.com` under an existing site from its card |
 | **Live logs** | Per-site log panel with an errors-and-warnings-only tab |
 | **Resource stats** | Per-site disk usage, CPU, RAM, and uptime; plus whole-machine CPU/RAM |
@@ -237,7 +237,9 @@ proxdeploy deploy <repo_url> <site> <port> [--service unit]
                                                deploy a dynamic (reverse-proxy) site
 proxdeploy update  <site>                      git pull + nginx reload
 proxdeploy restart <site>                      reload nginx (+ restart its systemd unit)
-proxdeploy pause   <site>                      show the paused page and stop its unit
+proxdeploy pause   <site> [page options]       show a paused page and stop its unit
+proxdeploy pages                               list the pages a paused site can show
+proxdeploy pages preview <page> [options]      open a page in your browser without pausing
 proxdeploy resume  <site>                      bring a paused site back
 proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on
 proxdeploy delete  <site>                      remove site, nginx config, DNS record
@@ -295,18 +297,50 @@ and redirects.
 
 ### Pause / resume
 
-Pausing stops the site's systemd unit and swaps its nginx config for a small
-inline "Site paused" page. On a 1 GB Pi this is the difference between running
+Pausing stops the site's systemd unit and swaps its nginx config for a page that
+answers every request. On a 1 GB Pi this is the difference between running
 twenty services and running twenty-five. Resume restores the real config and
 starts the process again. If nginx rejects either config, the change is rolled
 back automatically.
+
+**Choosing the page.** Pick one from the library and, optionally, replace its words:
+
+| Page (`--page`) | Status | Default headline | Use it for |
+|---|---|---|---|
+| `paused` (default) | 503 | This site is paused | Switched off for now |
+| `maintenance` | 503 | Back shortly | Planned work; pair with `--eta` |
+| `coming-soon` | 503 | Coming soon | A site that isn't open yet |
+| `not-found` | 404 | Nothing here | Act as if nothing is at the address |
+| `gone` | 410 | This site has closed | Closed for good; pair with `--link` to where it went |
+
+```bash
+proxdeploy pause blog --page maintenance --eta "Monday morning"
+proxdeploy pause shop --page gone --message "We moved to a new home." --link https://newshop.example.org
+proxdeploy pause blog --title "Taking a break"          # on a paused site: changes its page
+proxdeploy pages preview coming-soon --title "Soon"     # look first, pause nothing
+```
+
+`--title` (90 characters), `--message` (600; a blank line starts a new paragraph),
+`--eta` (an "Expected back" note), `--link` + `--link-text` (one button, http(s) only).
+In the dashboard, **Pause** opens a sheet with the same choices and a live preview,
+and a paused site's menu has **Change paused page**. The last choice is remembered
+for the next pause.
+
+The page is self-contained (inline CSS, no scripts, no outside requests), follows
+the visitor's light or dark mode, and is sent with `Cache-Control: no-store`,
+`X-Robots-Tag: noindex`, and `Retry-After` on 503s. It is written to
+`/var/www/_proxdeploy-paused/<site>.html` and served by nginx through an internal
+`error_page`, never pasted into the nginx config, so nothing typed into a page can
+change nginx's configuration. All text is HTML-escaped. Worker nodes get the page
+rendered by the controller; an older node agent falls back to its standard page
+and the response says so.
 
 ### Health monitor and alerts
 
 A background thread checks every site over HTTPS every 5 minutes, the way a
 visitor reaches it, so the whole chain is tested: DNS, Cloudflare, the tunnel,
 nginx and the app. Any answer below 500 counts as up; a paused site is expected
-to answer 503 and is never alerted on. Every 6 hours it also records:
+to answer its page's status (503, or 404/410) and is never alerted on. Every 6 hours it also records:
 
 - **Visitor encryption:** the TLS 1.3 key exchange Cloudflare's edge
   negotiates. `X25519MLKEM768` means post-quantum hybrid; anything else is
@@ -412,7 +446,10 @@ session.
 | `POST` | `/api/update` | `{subdomain}` — git pull + reload |
 | `POST` | `/api/restart` | `{subdomain}` — nginx reload + optional systemd restart |
 | `POST` | `/api/delete` | `{subdomain}` |
-| `POST` | `/api/pause` · `/api/resume` | `{subdomain}` |
+| `POST` | `/api/pause` | `{subdomain, page?, title?, message?, eta?, link_url?, link_text?}`; on a paused site, changes its page |
+| `POST` | `/api/resume` | `{subdomain}` |
+| `GET` | `/api/pause/pages` | The page library with each page's status and default wording |
+| `POST` | `/api/pause/preview` | Same options as pause; returns `{status, html}` without pausing |
 | `POST` | `/api/edit` | `{subdomain, project?, service_name?}` |
 | `POST` | `/api/ext/add` · `/ext/update` · `/ext/remove` | `{subdomain, path, repo_url?, port?}` |
 | `POST` | `/api/redirect/add` · `/redirect/edit` | `{subdomain, target, preserve_path?, domain?}` |
@@ -433,6 +470,7 @@ proxdeploy/
 ├── app.py                  Flask backend — all deploy/update/delete/log logic
 ├── monitor.py              Background uptime, encryption and certificate checks + alerts
 ├── ratelimit.py            Brute-force limits for the login form and the API key
+├── pausepages.py           The paused-page library: validation and rendering
 ├── requirements.txt        Python dependencies (flask, bcrypt, requests)
 ├── proxdeploy.service      systemd unit (setup.sh writes one for your user)
 ├── proxdeploy-ingress      Root helper that adds a domain to the tunnel config
@@ -602,6 +640,12 @@ root credentials.
 ## Changelog
 
 ### December 2026
+- **Choose the paused page.** Five pages (paused, maintenance, coming soon,
+  404, 410) with your own headline, message, "expected back" note and link.
+  CLI `pause --page ...` and `pages`, a pause sheet with live preview in the
+  dashboard. Pages are served from files, so page text can never reach nginx's
+  config. Needs `/var/www/_proxdeploy-paused` (setup.sh creates it; on an
+  existing install run `sudo install -d -o $USER -m 755 /var/www/_proxdeploy-paused`).
 - **Health monitor.** Every site is checked over HTTPS every 5 minutes. The
   dashboard gets a Health tile, a Down badge on failing rows, and per-site
   details: uptime, whether visitors get post-quantum encryption, certificate

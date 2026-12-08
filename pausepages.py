@@ -43,7 +43,7 @@ PAGES = {
     },
     "not-found": {
         "name": "Not found (404)",
-        "about": "Pretend nothing is here. Answers 404.",
+        "about": "Act as if nothing is here.",
         "status": 404,
         "accent": "#737373",
         "numeral": "404",
@@ -52,7 +52,7 @@ PAGES = {
     },
     "gone": {
         "name": "Gone (410)",
-        "about": "Closed for good, optionally with a link to where it went. Answers 410.",
+        "about": "Closed for good, optionally with a link to where it went.",
         "status": 410,
         "accent": "#A3A3A3",
         "numeral": "410",
@@ -124,8 +124,11 @@ def has_page_options(data):
     return any((data or {}).get(k) not in (None, "") for k in OPTION_KEYS)
 
 
-def render(opts, fqdn):
-    """Render a page from cleaned options. Returns (status, html)."""
+def render(opts, fqdn, animate=True):
+    """Render a page from cleaned options. Returns (status, html).
+
+    animate=False drops the entrance fade, for live previews that re-render
+    on every keystroke."""
     opts = opts or {}
     page = PAGES.get(opts.get("page"), PAGES[DEFAULT_PAGE])
     message = opts.get("message") or page["message"]
@@ -138,6 +141,7 @@ def render(opts, fqdn):
         "eta": opts.get("eta"),
         "link_url": opts.get("link_url"),
         "link_text": opts.get("link_text") or page.get("link_text") or "Continue",
+        "animate": animate,
     }
     return page["status"], _TEMPLATE.render(**ctx)
 
@@ -202,9 +206,9 @@ main { width: 100%; max-width: 680px; animation: rise 800ms var(--ease) both; }
 }
 h1 {
   margin: 0 0 16px; font-weight: 600; font-size: 36px; line-height: 40px;
-  letter-spacing: -0.02em; text-wrap: balance;
+  letter-spacing: -0.02em; text-wrap: balance; overflow-wrap: anywhere;
 }
-.msg { margin: 0; color: var(--mute); text-wrap: pretty; max-width: 36em; }
+.msg { margin: 0; color: var(--mute); text-wrap: pretty; max-width: 36em; overflow-wrap: anywhere; }
 .msg + .msg { margin-top: 16px; }
 .eta {
   display: inline-flex; gap: 8px; align-items: baseline; margin: 24px 0 0;
@@ -230,6 +234,9 @@ h1 {
 }
 @keyframes rise { from { opacity: 0; transform: translateY(16px); filter: blur(8px); } }
 @media (prefers-reduced-motion: reduce) { main { animation: none; } .btn { transition: none; } }
+{% if not animate %}
+main { animation: none; }
+{% endif %}
 </style>
 </head>
 <body>

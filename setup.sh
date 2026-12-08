@@ -489,6 +489,12 @@ ENV
   ok "Wrote .env (mode 600) with freshly generated keys"
 fi
 
+# --- 5b-bis. paused pages folder ---
+step "Paused pages folder"
+# Paused sites' pages are files that nginx (www-data) reads and the app writes.
+sudo install -d -o "$RUN_USER" -g "$RUN_USER" -m 755 /var/www/_proxdeploy-paused
+ok "/var/www/_proxdeploy-paused"
+
 # --- 5c. sudoers ---
 step "Sudoers rule"
 info "ProxDeploy needs passwordless sudo for a few specific commands."
