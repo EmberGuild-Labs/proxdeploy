@@ -9,6 +9,7 @@ import requests
 import bcrypt
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from functools import wraps
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -1381,6 +1382,7 @@ def delete():
 # anything else that would regenerate the config, writes the originals back
 # byte for byte. Removing an imported site only takes it off the list.
 ADOPT_DIR = os.path.join(BASE_DIR, "adopted")
+DASHBOARD_PORT = int(os.environ.get("PORT", "2096"))
 
 def _server_blocks(text):
     """(server_names, listen_ports, root, proxy_port, is_default) per server block."""
@@ -1430,6 +1432,8 @@ def import_candidates():
         names, ports, root, proxy, _ = block
         if host in known or host in found or "*" in host or host in ("localhost", "_"):
             return
+        if proxy == DASHBOARD_PORT or host == (urlparse(public_url()).hostname or ""):
+            return          # ProxDeploy's own dashboard: never something to pause
         domain = next((d for d in sorted(DOMAINS, key=len, reverse=True)
                        if host == d or host.endswith("." + d)), None)
         found[host] = {"fqdn": host, "file": fname, "port": port, "domain": domain,
