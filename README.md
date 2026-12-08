@@ -433,6 +433,9 @@ the page asks ProxDeploy to start the site, shows "Starting up... 3 s" while it
 waits, then "Ready. Opening the site." and reloads into it. In testing, a small
 Flask app was back within 8 seconds.
 
+In the dashboard a sleeping site shows **Asleep** (indigo), not Paused (orange), and
+`proxdeploy status` lists it as `asleep`.
+
 **Sleep now.** To put an app to sleep straight away, without waiting, use **Sleep
 now** in the site's settings, **Sleep until visited** in its row menu, or
 `proxdeploy sleep <site>`. It works whether idle sleep is on or not; the next
@@ -834,6 +837,8 @@ root credentials.
 ## Changelog
 
 ### December 2026
+- **Asleep is its own status.** Sleeping sites show an indigo **Asleep** badge, their
+  own list filter and count, and `asleep` in `proxdeploy status`, apart from paused ones.
 - **The node agent is released.** `node-agent/` holds the worker that lets one
   ProxDeploy deploy to several Pis, with install steps in its README.
 - **Import existing sites.** Older sites nginx already serves can be listed,
