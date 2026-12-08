@@ -430,8 +430,8 @@ When nobody has opened the site for that long, ProxDeploy pauses it the normal w
 (the app is stopped and switched off at boot) and shows a **"Getting things ready
 for you"** page in the site's last chosen look. The next person to open it wakes it:
 the page asks ProxDeploy to start the site, shows "Starting up... 3 s" while it
-waits, then "Ready. Opening the site." and reloads into it. In the live test,
-RobotSpy was back within 8 seconds.
+waits, then "Ready. Opening the site." and reloads into it. In testing, a small
+Flask app was back within 8 seconds.
 
 **Sleep now.** To put an app to sleep straight away, without waiting, use **Sleep
 now** in the site's settings, **Sleep until visited** in its row menu, or
