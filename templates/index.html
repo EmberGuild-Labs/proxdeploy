@@ -183,6 +183,62 @@
   </form>
 </dialog>
 
+<!-- ── Pause a site / choose its paused page ──────────────────────────────── -->
+<dialog class="sheet wide" id="pause-sheet" aria-labelledby="pause-title">
+  <form method="dialog" id="pause-form" novalidate>
+    <div class="sheet-head">
+      <div class="titles">
+        <h2 class="sheet-title" id="pause-title">Pause site</h2>
+        <p class="sheet-sub" id="pause-sub">Choose what visitors see while it's paused.</p>
+      </div>
+      <button class="icon-btn" type="button" data-close aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div class="sheet-body">
+      <div id="p-notice"></div>
+      <div class="pause-grid">
+        <div class="fset">
+          <div class="field">
+            <label for="p-page">Page</label>
+            <select class="input" id="p-page"></select>
+            <p class="help" id="p-about"></p>
+          </div>
+          <div class="field">
+            <label for="p-title">Headline</label>
+            <input class="input" id="p-title" maxlength="90" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="p-message">Message</label>
+            <textarea class="input" id="p-message" rows="3" maxlength="600"></textarea>
+            <p class="help">Leave a field empty to use the page's own wording. A blank line starts a new paragraph.</p>
+          </div>
+          <div class="field">
+            <label for="p-eta">Expected back <span class="help" style="display:inline">(optional)</span></label>
+            <input class="input" id="p-eta" maxlength="60" placeholder="Monday morning" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="p-link">Button link <span class="help" style="display:inline">(optional)</span></label>
+            <input class="input" id="p-link" maxlength="300" placeholder="https://example.com" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field" id="p-link-text-field" hidden>
+            <label for="p-link-text">Button text</label>
+            <input class="input" id="p-link-text" maxlength="40" autocomplete="off">
+          </div>
+        </div>
+        <div class="field">
+          <span class="label" id="p-preview-label">Preview</span>
+          <div class="pause-preview"><iframe id="p-preview" title="Preview of the paused page" sandbox="" loading="lazy"></iframe></div>
+          <p class="help" id="p-status"></p>
+        </div>
+      </div>
+      <div id="p-error" class="notice bad" hidden role="alert"></div>
+    </div>
+    <div class="sheet-foot">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="submit" id="p-submit" data-busy="Pausing">Pause site</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- ── Connect a domain ───────────────────────────────────────────────────── -->
 <dialog class="sheet" id="domain-sheet" aria-labelledby="domain-title">
   <form method="dialog" id="domain-form" novalidate>
@@ -596,7 +652,8 @@ function siteMenu(k) {
   }
   items.push(paused
     ? { label: "Resume", icon: "play", disabled: busyNow, run: () => doPause(k, false) }
-    : { label: "Pause", icon: "pause", disabled: busyNow, run: () => doPause(k, true) });
+    : { label: "Pause…", icon: "pause", disabled: busyNow, run: () => doPause(k, true) });
+  if (paused) items.push({ label: "Change paused page…", icon: "gear", disabled: busyNow, run: () => openPause(k) });
   items.push("-");
   items.push({ label: "Open site", icon: "external", run: () => window.open(`https://${fqdnOf(k)}`, "_blank", "noopener") });
   if (!s.redirect_to) items.push({ label: "Logs", icon: "logs", run: () => openLogs(k) });
@@ -618,19 +675,90 @@ async function doRestart(k) {
   pollResources();
 }
 async function doPause(k, pause) {
-  const s = svcOf(k);
-  if (pause && !s.redirect_to && s.port && !s.service_name) {
-    const go = await confirmDialog({
-      title: `Pause ${fqdnOf(k)}?`,
-      body: "This app has no systemd service set, so pausing only shows visitors the paused page. The process keeps running and using memory. Set its service in Settings to stop it too.",
-      confirm: "Pause anyway",
-    });
-    if (!go) return;
-  }
-  toast(`${pause ? "Pausing" : "Resuming"} ${fqdnOf(k)}…`);
-  report(await api(pause ? "api/pause" : "api/resume", { subdomain: k }));
+  if (pause) return openPause(k);
+  toast(`Resuming ${fqdnOf(k)}…`);
+  report(await api("api/resume", { subdomain: k }));
   pollStatus(); pollResources();
 }
+
+// ── Pause sheet: pick a page from the library, edit its wording, preview ──
+let PAGES = null, pauseKey = null, previewTimer = null, previewSeq = 0;
+const P_FIELDS = { title: "#p-title", message: "#p-message", eta: "#p-eta", link_url: "#p-link", link_text: "#p-link-text" };
+const pageInfo = id => (PAGES || []).find(p => p.id === id) || (PAGES || [])[0];
+
+async function openPause(k) {
+  if (!PAGES) {
+    const r = await api("api/pause/pages");
+    if (!r.ok) return toast(r.error || "Couldn't load the page library.", "err");
+    PAGES = r.pages;
+    $("#p-page").innerHTML = PAGES.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  }
+  pauseKey = k;
+  const s = svcOf(k), paused = s.status === "paused", saved = s.pause_page || {};
+  $("#pause-form").reset();
+  $("#p-error").hidden = true;
+  $("#pause-title").textContent = paused ? "Change paused page" : `Pause ${fqdnOf(k)}`;
+  $("#pause-sub").textContent = paused
+    ? `${fqdnOf(k)} is paused. Pick a different page or change its wording.`
+    : "Its app stops and visitors see the page you choose until you resume it.";
+  $("#p-submit").textContent = paused ? "Update page" : "Pause site";
+  $("#p-submit").dataset.busy = paused ? "Updating" : "Pausing";
+  $("#p-notice").innerHTML = !paused && !s.redirect_to && s.port && !s.service_name
+    ? noticeHTML("warn", "This app has no systemd service set, so pausing only swaps in the page. The process keeps running and using memory. Set its service in Settings to stop it too.")
+    : "";
+  $("#p-page").value = pageInfo(saved.page)?.id || PAGES[0].id;
+  for (const [key, sel] of Object.entries(P_FIELDS)) $(sel).value = saved[key] || "";
+  syncPauseDefaults();
+  openDialog($("#pause-sheet"));
+  $("#p-page").focus();
+}
+
+function pauseBody() {
+  const body = { subdomain: pauseKey, page: $("#p-page").value };
+  for (const [key, sel] of Object.entries(P_FIELDS)) {
+    const v = $(sel).value.trim();
+    if (v && !(key === "link_text" && !$("#p-link").value.trim())) body[key] = v;
+  }
+  return body;
+}
+
+function syncPauseDefaults() {
+  const p = pageInfo($("#p-page").value);
+  $("#p-about").textContent = `${p.about} Visitors get HTTP ${p.status}.`;
+  $("#p-title").placeholder = p.title;
+  $("#p-message").placeholder = p.message;
+  $("#p-link-text").placeholder = p.link_text || "Continue";
+  $("#p-link-text-field").hidden = !$("#p-link").value.trim();
+  schedulePreview();
+}
+
+function schedulePreview() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    const seq = ++previewSeq;
+    const r = await api("api/pause/preview", pauseBody());
+    if (seq !== previewSeq) return;            // a newer edit already asked
+    if (!r.ok) { $("#p-status").textContent = r.error; return; }
+    $("#p-preview").srcdoc = r.html;
+    $("#p-status").textContent = `Visitors get HTTP ${r.status}${r.status === 503 ? " with Retry-After, so search engines come back later" : r.status === 404 ? " (not found)" : " (gone for good)"}.`;
+  }, 250);
+}
+
+$("#p-page").addEventListener("change", syncPauseDefaults);
+$("#pause-form").addEventListener("input", e => {
+  if (e.target.id === "p-page") return;
+  if (e.target.id === "p-link") $("#p-link-text-field").hidden = !e.target.value.trim();
+  schedulePreview();
+});
+$("#pause-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const err = msg => { $("#p-error").innerHTML = `${icon("alert")}<span>${esc(msg)}</span>`; $("#p-error").hidden = false; };
+  const res = await busy(e.submitter || $("#p-submit"), () => api("api/pause", pauseBody()));
+  if (!res.ok) return err(res.error);
+  $("#pause-sheet").close();
+  toast(res.message, "ok");
+  pollStatus(); pollResources();
+});
 async function doDelete(k) {
   const s = svcOf(k);
   const ok = await confirmDialog({
@@ -835,7 +963,7 @@ function healthFacts(k) {
   if (!h) return [kv("Uptime check", state.health ? "Not checked yet" : "")];
   const warn = t => `<span style="color:var(--red)">${t}</span>`;
   let up;
-  if (h.state === "paused") up = "Paused (answers 503, as expected)";
+  if (h.state === "paused") up = `Paused (answers ${h.code || 503}, as expected)`;
   else if (h.state === "down") up = warn(`Down since ${esc(fmtAgo(h.since))} · ${esc(h.code != null ? "HTTP " + h.code : h.error || "no answer")}`);
   else up = `Up · HTTP ${esc(h.code)} in ${esc(h.ms)} ms`;
   up += ` <span class="muted">· checked ${esc(fmtAgo(h.checked_at))}</span>`;
@@ -868,6 +996,7 @@ function renderSite(first) {
         ${redirect ? "" : `<button class="btn" data-sact="update" data-busy="Updating">${icon("update")}Update</button>
         <button class="btn" data-sact="restart" data-busy="Restarting">${icon("restart")}Restart</button>`}
         <button class="btn" data-sact="pause" id="s-pause"></button>
+        ${paused ? `<button class="btn" data-sact="pagepick">Change page</button>` : ""}
         ${redirect ? `<button class="btn" data-sact="open">${icon("external")}Open</button>` : `<button class="btn" data-sact="logs">${icon("logs")}Logs</button>`}
       </div>
 
@@ -1023,6 +1152,7 @@ function wireSite(k) {
       if (a === "update") await busy(b, () => doUpdate(k));
       else if (a === "restart") await busy(b, () => doRestart(k));
       else if (a === "pause") await busy(b, () => doPause(k, s.status !== "paused"));
+      else if (a === "pagepick") openPause(k);
       else if (a === "logs") openLogs(k);
       else if (a === "open") window.open(`https://${fqdnOf(k)}`, "_blank", "noopener");
       else if (a === "delete") doDelete(k);

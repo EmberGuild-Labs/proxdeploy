@@ -568,3 +568,21 @@ dialog.panel[open]::backdrop { opacity: 1; }
 @media (prefers-contrast: more) and (prefers-color-scheme: dark) {
   :root { --separator: rgba(235, 235, 245, 0.4); --border: rgba(255, 255, 255, 0.3); --label-2: #d1d1d6; --label-3: #c7c7cc; }
 }
+
+/* ── Pause sheet ─────────────────────────────────────────────────────────── */
+.pause-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+.pause-grid .fset { display: flex; flex-direction: column; gap: 16px; }
+.pause-preview {
+  position: relative; aspect-ratio: 4 / 5; border-radius: 12px; overflow: hidden;
+  background: var(--fill); box-shadow: inset 0 0 0 1px var(--separator, rgba(127,127,127,.2));
+}
+.pause-preview iframe {
+  position: absolute; inset: 0; width: 200%; height: 200%; border: 0;
+  transform: scale(0.5); transform-origin: 0 0; pointer-events: none;
+}
+textarea.input { resize: vertical; min-height: 80px; font-family: inherit; line-height: 1.45; }
+@media (max-width: 640px) {
+  .pause-grid { grid-template-columns: 1fr; }
+  .pause-preview { aspect-ratio: 4 / 3; }
+}
+

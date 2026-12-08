@@ -6,7 +6,8 @@ the app) and keeps the results in memory for the dashboard.
 
 * Uptime, every MONITOR_INTERVAL seconds (default 300): one GET, no redirects
   followed. Any answer below 500 counts as up. A paused site is expected to
-  answer 503 and is shown as paused, never alerted on.
+  answer its pause page's status (503, or 404/410) and is shown as paused,
+  never alerted on.
 * Security, every MONITOR_TLS_INTERVAL seconds (default 6 h): the TLS key
   exchange the edge negotiates (is it post-quantum, i.e. X25519MLKEM768?) and
   how many days the certificate has left. The local tunnel's config is read
@@ -242,7 +243,7 @@ def _uptime_one(t):
     code, ms, err = _check_http(fqdn)
     paused = t.get("status") == "paused"
     up = code is not None and code < 500
-    if paused and code == 503:
+    if paused and code == t.get("pause_status", 503):   # 503, or 404/410 for those pages
         state = "paused"
     elif up:
         state = "up"

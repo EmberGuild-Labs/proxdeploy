@@ -15,6 +15,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import ratelimit
 import monitor
+import pausepages
 
 app = Flask(__name__)
 # Prefix-aware: when nginx mounts the dashboard under a path such as /deploy/
@@ -32,6 +33,9 @@ LOG_DIR      = "logs"
 WWW_ROOT     = "/var/www"
 NGINX_SITES  = "/etc/nginx/sites-available"
 NGINX_ENABLED = "/etc/nginx/sites-enabled"
+# Where paused sites' pages live. nginx (www-data) must be able to read it and
+# this app must be able to write it: setup.sh creates it owned by the app user.
+PAUSE_DIR    = os.environ.get("PAUSE_PAGES_DIR", "/var/www/_proxdeploy-paused")
 
 # ProxDeploy's own directory — .env lives beside app.py and is rewritten in
 # place when a domain is added, so the path has to be absolute (systemd sets
@@ -811,40 +815,61 @@ def write_site_config(key, svc):
         extensions=svc.get("extensions") or {},
     )
 
-PAUSED_HTML = (
-    "<!doctype html><html lang=en><head><meta charset=utf-8>"
-    "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
-    "<meta name=color-scheme content=\"light dark\"><title>Paused</title>"
-    "<style>:root{--bg:#f5f5f7;--fg:#1d1d1f;--mute:#6e6e73}"
-    "@media (prefers-color-scheme:dark){:root{--bg:#000;--fg:#f5f5f7;--mute:#98989d}}"
-    "body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);"
-    "font:17px/1.47 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;text-align:center;padding:24px}"
-    "i{display:block;width:12px;height:12px;border-radius:50%;background:#ff9f0a;margin:0 auto 20px;"
-    "box-shadow:0 0 0 6px rgba(255,159,10,.18)}"
-    "h1{font-size:32px;line-height:1.1;letter-spacing:-.02em;font-weight:700;margin:0 0 8px}"
-    "p{color:var(--mute);margin:0;max-width:28em}"
-    "</style></head><body><main><i></i><h1>This site is paused</h1>"
-    "<p>It has been switched off for now to save resources. Check back soon.</p></main></body></html>"
-)
+def pause_page_path(key):
+    return os.path.join(PAUSE_DIR, f"{key}.html")
 
-def write_paused_config(key, fqdn):
-    """Swap the site's nginx config for a lightweight 'paused' page."""
-    block = f"""server {{
+def paused_vhost(fqdn, status, page_path):
+    """nginx config for a paused site: every request gets `status` and the page.
+
+    The page is a file (not an inline `return` string), so nothing a user types
+    into the page can reach nginx's config syntax."""
+    retry = "\n        add_header Retry-After 3600 always;" if status == 503 else ""
+    return f"""server {{
     listen 80;
     server_name {fqdn};
 
-    location / {{
+    error_page {status} /__proxdeploy_paused.html;
+    location = /__proxdeploy_paused.html {{
+        internal;
+        alias {page_path};
         default_type text/html;
-        return 503 '{PAUSED_HTML}';
+        charset utf-8;
+        add_header Cache-Control "no-store" always;
+        add_header X-Robots-Tag "noindex" always;{retry}
+    }}
+
+    location / {{
+        return {status};
     }}
 }}
 """
+
+def write_paused_config(key, fqdn, opts=None):
+    """Swap the site's nginx config for its paused page (see pausepages.py)."""
+    status, html = pausepages.render(opts, fqdn)
+    try:
+        os.makedirs(PAUSE_DIR, mode=0o755, exist_ok=True)
+        path = pause_page_path(key)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(html)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except PermissionError:
+        raise OSError(f"{PAUSE_DIR} is missing or not writable. Create it once with: "
+                      f"sudo install -d -o $USER -m 755 {PAUSE_DIR}")
     cfg_path = f"{NGINX_SITES}/{key}"
     with open(cfg_path, "w") as f:
-        f.write(block)
+        f.write(paused_vhost(fqdn, status, path))
     link = f"{NGINX_ENABLED}/{key}"
     if not os.path.lexists(link):
         os.symlink(cfg_path, link)
+
+def remove_pause_page(key):
+    try:
+        os.remove(pause_page_path(key))
+    except OSError:
+        pass
 
 def remove_nginx_config(subdomain):
     # lexists (not exists) so dangling symlinks in sites-enabled are removed
@@ -852,6 +877,7 @@ def remove_nginx_config(subdomain):
     for path in [f"{NGINX_ENABLED}/{subdomain}", f"{NGINX_SITES}/{subdomain}"]:
         if os.path.lexists(path):
             os.remove(path)
+    remove_pause_page(subdomain)
 
 def reload_nginx(name):
     ok, out = run_cmd("sudo nginx -t && sudo systemctl reload nginx", name=name)
@@ -1276,55 +1302,98 @@ def delete():
 @app.route("/api/pause", methods=["POST"])
 @login_required
 def pause():
-    subdomain, svc, err = get_service_or_error(request.json)
+    """Pause a site, or change the page of a site that is already paused.
+
+    Optional body keys choose the page (see pausepages.py): page, title,
+    message, eta, link_url, link_text. Without them the default page is used,
+    or, for an already paused site, nothing is changed."""
+    data = request.json or {}
+    subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
-    if svc.get("status") == "paused":
-        return jsonify({"ok": False, "error": f"{subdomain} is already paused."})
+    already = svc.get("status") == "paused"
+    if already and not pausepages.has_page_options(data):
+        return jsonify({"ok": False, "error": f"{subdomain} is already paused. Pass page options to change its page."})
+    opts, perr = pausepages.clean_options(data)
+    if perr:
+        return jsonify({"ok": False, "error": perr})
+    fqdn = svc_fqdn(subdomain, svc)
+    page_name = pausepages.PAGES[opts["page"]]["name"]
+    paused_at = svc.get("paused_at") if already else datetime.now().isoformat()
 
-    log(subdomain, f"Pausing {svc_fqdn(subdomain, svc)}")
+    log(subdomain, f"{'Changing the paused page of' if already else 'Pausing'} {fqdn} ({page_name})")
 
     node = svc_node(svc)
     if is_remote(node):
-        ok, res = node_api(node, "POST", "/agent/pause", {"key": subdomain})
+        status, html = pausepages.render(opts, fqdn)
+        ok, res = node_api(node, "POST", "/agent/pause", {"key": subdomain, "status": status, "html": html})
         if not ok:
             log(subdomain, f"Node '{node}' could not pause the site: {res}", "ERROR")
             return jsonify({"ok": False, "error": res})
-        update_service(subdomain, status="paused", paused_at=datetime.now().isoformat())
-        log(subdomain, "Site paused — visitors now see the paused page.")
-        return jsonify({"ok": True, "message": f"{subdomain} paused on {node}."})
+        update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts)
+        note = "" if isinstance(res, dict) and res.get("page") else \
+               f" Node '{node}' runs an older agent, so it shows its standard paused page."
+        log(subdomain, f"Paused page set: {page_name}." + note)
+        return jsonify({"ok": True, "message": f"{subdomain} {'page updated' if already else 'paused'} on {node} ({page_name}).{note}"})
 
     # Stop the app process first (frees RAM/CPU) — extensions' apps too
     unit = svc.get("service_name") or ""
-    if unit:
-        systemctl_unit("stop", unit, subdomain)
-    for ext in (svc.get("extensions") or {}).values():
-        if ext.get("service_name"):
-            systemctl_unit("stop", ext["service_name"], subdomain)
+    if not already:
+        if unit:
+            systemctl_unit("stop", unit, subdomain)
+        for ext in (svc.get("extensions") or {}).values():
+            if ext.get("service_name"):
+                systemctl_unit("stop", ext["service_name"], subdomain)
 
-    # Swap nginx config for the 'paused' page
-    try:
-        write_paused_config(subdomain, svc_fqdn(subdomain, svc))
-    except Exception as e:
-        log(subdomain, f"Failed to write paused config: {e}", "ERROR")
-        return jsonify({"ok": False, "error": "Could not write paused Nginx config — check logs."})
-
-    ok, _ = reload_nginx(subdomain)
-    if not ok:
-        # Roll back so the site isn't left half-broken
-        log(subdomain, "Nginx rejected paused config — rolling back.", "ERROR")
+    def roll_back():
         try:
-            write_site_config(subdomain, svc)
+            if already:      # put the previous page back
+                write_paused_config(subdomain, fqdn, svc.get("pause_page"))
+            else:
+                write_site_config(subdomain, svc)
+                remove_pause_page(subdomain)
             reload_nginx(subdomain)
-            if unit:
+            if unit and not already:
                 systemctl_unit("start", unit, subdomain)
         except Exception as e:
             log(subdomain, f"Rollback failed: {e}", "ERROR")
+
+    try:
+        write_paused_config(subdomain, fqdn, opts)
+    except Exception as e:
+        log(subdomain, f"Failed to write paused config: {e}", "ERROR")
+        roll_back()
+        return jsonify({"ok": False, "error": f"Could not write the paused page: {e}"})
+
+    ok, _ = reload_nginx(subdomain)
+    if not ok:
+        log(subdomain, "Nginx rejected paused config — rolling back.", "ERROR")
+        roll_back()
         return jsonify({"ok": False, "error": "Nginx reload failed — pause rolled back."})
 
-    update_service(subdomain, status="paused", paused_at=datetime.now().isoformat())
-    log(subdomain, "Site paused — visitors now see the paused page.")
-    return jsonify({"ok": True, "message": f"{subdomain} paused."})
+    update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts)
+    log(subdomain, f"Paused page set: {page_name} — visitors now see it.")
+    return jsonify({"ok": True, "message": f"{subdomain} {'page updated' if already else 'paused'} ({page_name})."})
+
+@app.route("/api/pause/pages")
+@login_required
+def pause_pages():
+    """The page library, with each page's defaults."""
+    return jsonify({"ok": True, "pages": pausepages.catalog(), "limits": pausepages.LIMITS})
+
+@app.route("/api/pause/preview", methods=["POST"])
+@login_required
+def pause_preview():
+    """Render a page without pausing anything (for the dashboard preview)."""
+    data = request.json or {}
+    opts, perr = pausepages.clean_options(data)
+    if perr:
+        return jsonify({"ok": False, "error": perr})
+    key = (data.get("subdomain") or "").strip().lower()
+    svc = load_config().get("services", {}).get(key) if valid_subdomain(key) else None
+    fqdn = svc_fqdn(key, svc) if svc else "example.com"
+    status, html = pausepages.render(opts, fqdn)
+    return jsonify({"ok": True, "status": status, "html": html})
 
 @app.route("/api/resume", methods=["POST"])
 @login_required
@@ -1368,6 +1437,7 @@ def resume():
         log(subdomain, "Nginx reload failed on resume.", "ERROR")
         return jsonify({"ok": False, "error": "Nginx reload failed — check logs."})
 
+    remove_pause_page(subdomain)
     update_service(subdomain, status="online", paused_at=None)
     log(subdomain, "Site resumed.")
     if not unit_ok:
@@ -2242,7 +2312,7 @@ def monitor_targets():
     """Every site the monitor should check, as a visitor would reach it."""
     cfg = load_config()
     return [{"key": key, "fqdn": svc_fqdn(key, svc), "status": svc.get("status", ""),
-             "node": svc_node(svc)}
+             "node": svc_node(svc), "pause_status": pausepages.status_of(svc.get("pause_page"))}
             for key, svc in cfg.get("services", {}).items()]
 
 def tunnel_settings(path):

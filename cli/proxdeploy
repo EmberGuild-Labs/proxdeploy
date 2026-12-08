@@ -24,13 +24,24 @@ Usage:
                                                  deploy a dynamic (reverse-proxy) site
   proxdeploy update  <site>                      git pull + nginx reload
   proxdeploy restart <site>                      reload nginx (+ restart systemd service if set)
-  proxdeploy pause   <site>                      show the paused page (and stop its app service)
+  proxdeploy pause   <site> [page options]       show a paused page (and stop its app service)
+  proxdeploy pages                               list the pages a paused site can show
+  proxdeploy pages preview <page> [options]      open a page in your browser without pausing
   proxdeploy resume  <site>                      bring a paused site back
   proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on ('-' clears it)
   proxdeploy delete  <site>                      remove site, nginx config, DNS record
   proxdeploy logs    <site>                      show last 200 log lines
   proxdeploy logs    <site> --errors             show errors/warnings only
   proxdeploy setup                               (re)configure SSH credentials and API key
+
+Choosing the paused page:
+  --page <id>          paused (default), maintenance, coming-soon, not-found, gone
+  --title "<text>"     headline              --message "<text>"   body (blank line = new paragraph)
+  --eta "<text>"       "Expected back" note  --link <url> [--link-text "<text>"]   one button
+
+  proxdeploy pause blog --page maintenance --eta "Monday morning"
+  proxdeploy pause shop --page gone --link https://newshop.example.org
+  Running pause again on a paused site changes its page; resume brings the site back.
 
 Deploying to a second domain:
   add --domain <example.com> to `deploy`, and use '@' as the subdomain to
@@ -439,6 +450,82 @@ def cmd_service(args, cfg):
         sys.exit(1)
 
 
+PAGE_FLAGS = {"--page": "page", "--title": "title", "--message": "message",
+              "--eta": "eta", "--link": "link_url", "--link-text": "link_text"}
+
+
+def parse_page_flags(args):
+    """Split `<positional...> --flag value ...` into (positionals, page options)."""
+    pos, opts, i = [], {}, 0
+    while i < len(args):
+        a = args[i]
+        flag, _, inline = a.partition("=")
+        if flag in PAGE_FLAGS:
+            if inline:
+                opts[PAGE_FLAGS[flag]] = inline
+            elif i + 1 < len(args):
+                opts[PAGE_FLAGS[flag]] = args[i + 1]
+                i += 1
+            else:
+                print(f"{flag} needs a value.")
+                sys.exit(1)
+        elif a.startswith("--"):
+            print(f"Unknown option {a}. Page options: {', '.join(PAGE_FLAGS)}")
+            sys.exit(1)
+        else:
+            pos.append(a)
+        i += 1
+    return pos, opts
+
+
+def cmd_pause(args, cfg):
+    pos, opts = parse_page_flags(args)
+    if not pos:
+        print("Usage: proxdeploy pause <site> [--page id] [--title ...] [--message ...] "
+              "[--eta ...] [--link url] [--link-text ...]")
+        sys.exit(1)
+    result = ssh_api(cfg, "POST", "/api/pause", {"subdomain": pos[0], **opts})
+    if result.get("ok"):
+        print(result.get("message"))
+    else:
+        print(f"Error: {result.get('error')}")
+        sys.exit(1)
+
+
+def cmd_pages(args, cfg):
+    if args and args[0] == "preview":
+        pos, opts = parse_page_flags(args[1:])
+        site = None
+        if pos:
+            opts.setdefault("page", pos[0])
+            site = pos[1] if len(pos) > 1 else None
+        payload = dict(opts)
+        if site:
+            payload["subdomain"] = site
+        result = ssh_api(cfg, "POST", "/api/pause/preview", payload)
+        if not result.get("ok"):
+            print(f"Error: {result.get('error')}")
+            sys.exit(1)
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), f"proxdeploy-preview-{opts.get('page', 'paused')}.html")
+        with open(path, "w") as f:
+            f.write(result["html"])
+        print(f"HTTP {result['status']} page written to {path}")
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.run([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    result = ssh_api(cfg, "GET", "/api/pause/pages")
+    if not result.get("ok"):
+        print(f"Error: {result.get('error', 'could not load the page list')}")
+        sys.exit(1)
+    print("Pages a paused site can show (proxdeploy pause <site> --page <id>):\n")
+    for p in result["pages"]:
+        print(f"  {p['id']:<12} HTTP {p['status']}  {p['name']}")
+        print(f"  {'':<12}           {p['about']}")
+        print(f"  {'':<12}           \"{p['title']}\" — {p['message']}\n")
+    print("Preview one: proxdeploy pages preview <id> [site] [--title ...] [--message ...]")
+
+
 COMMANDS = {
     "status":  cmd_status,
     "domains": cmd_domains,
@@ -450,7 +537,8 @@ COMMANDS = {
     "restart": cmd_restart,
     "delete":  cmd_delete,
     "logs":    cmd_logs,
-    "pause":   _simple("/api/pause", "pause"),
+    "pause":   cmd_pause,
+    "pages":   cmd_pages,
     "resume":  _simple("/api/resume", "resume"),
     "service": cmd_service,
 }
