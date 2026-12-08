@@ -303,6 +303,19 @@ twenty services and running twenty-five. Resume restores the real config and
 starts the process again. If nginx rejects either config, the change is rolled
 back automatically.
 
+A unit that starts at boot is also switched off at boot while the site is paused
+(`systemctl disable`), so a reboot can't bring a paused app back, and switched on
+again at resume. This needs passwordless sudo for `systemctl enable/disable`
+(`setup.sh` grants all of `systemctl`; older installs, see
+[Upgrading](#upgrading-older-installs-for-timed-pauses)). Without it the pause
+still works and the log notes that the unit stays enabled.
+
+**Sites whose tunnel skips nginx.** Some apps (WebSocket relays, for example) have
+their own cloudflared ingress rule straight to `localhost:<port>`, so nginx never
+sees their visitors. Pausing one stops the app first and then has nginx listen on
+`127.0.0.1:<port>` too, so visitors still get the page. Resume reloads nginx before
+starting the app, so the port is free again. The response says when this happens.
+
 **Choosing the page.** Pick one from the library and, optionally, replace its words:
 
 | Page (`--page`) | Status | Default headline | Use it for |
@@ -310,23 +323,44 @@ back automatically.
 | `paused` (default) | 503 | This site is paused | Switched off for now |
 | `maintenance` | 503 | Back shortly | Planned work; pair with `--eta` |
 | `coming-soon` | 503 | Coming soon | A site that isn't open yet |
+| `updating` | 503 | Updating | A short update; with `--until` it reloads itself when done |
+| `sleeping` | 503 | This site is asleep | Off for a season; set a wake-up time with `--until` |
+| `private` | 403 | This site is private | Closed to the public; optional `--link` elsewhere |
+| `moved` | 410 | This site has moved | Needs `--link`; forwards visitors there after 10 seconds |
 | `not-found` | 404 | Nothing here | Act as if nothing is at the address |
 | `gone` | 410 | This site has closed | Closed for good; pair with `--link` to where it went |
+
+`moved` is for telling people where a site went. For a permanent move that search
+engines should follow, add a redirect in the dashboard instead.
 
 ```bash
 proxdeploy pause blog --page maintenance --eta "Monday morning"
 proxdeploy pause shop --page gone --message "We moved to a new home." --link https://newshop.example.org
-proxdeploy pause blog --title "Taking a break"          # on a paused site: changes its page
+proxdeploy pause blog --title "Taking a break"          # on a paused site: changes only that
+proxdeploy pause blog --page updating --until 20m       # comes back by itself in 20 minutes
+proxdeploy pause blog --until none                      # keep it paused, drop the timer
 proxdeploy pages preview coming-soon --title "Soon"     # look first, pause nothing
 ```
 
 `--title` (90 characters), `--message` (600; a blank line starts a new paragraph),
-`--eta` (an "Expected back" note), `--link` + `--link-text` (one button, http(s) only).
-In the dashboard, **Pause** opens a sheet with the same choices and a live preview,
-and a paused site's menu has **Change paused page**. The last choice is remembered
-for the next pause.
+`--eta` (an "Expected back" note), `--link` + `--link-text` (one button, http(s) only),
+`--until` (when to resume by itself: `45m`, `2h`, `1d`, `18:00`, `"tomorrow 9:00"`,
+`"2026-12-24 18:00"` in your own time zone, or a full ISO time; `none` clears it).
+On a paused site, `pause` without `--page` changes only the options you pass.
 
-The page is self-contained (inline CSS, no scripts, no outside requests), follows
+**Timed pauses.** With a back-at time the controller resumes the site by itself
+(it checks every 20 seconds, and retries every 5 minutes if a resume fails). The
+page shows "Expected back" in the visitor's own time zone with a countdown ("That's
+in about 2 h 15 min"), and once the time has passed it reloads itself every 15 to 30
+seconds, so people waiting on it land on the real site. Without script the time is
+shown in UTC. The dashboard shows "Resumes …" on the site's row.
+In the dashboard, **Pause** opens a sheet with the same choices (including
+**Resume automatically**) and a live preview, and a paused site's menu has
+**Change paused page**. The last choice is remembered for the next pause, except
+its back-at time.
+
+The page is self-contained (inline CSS, a few lines of optional inline script for
+the countdown, reloading and the Moved page's forwarding, no outside requests), follows
 the visitor's light or dark mode, and is sent with `Cache-Control: no-store`,
 `X-Robots-Tag: noindex`, and `Retry-After` on 503s. It is written to
 `/var/www/_proxdeploy-paused/<site>.html` and served by nginx through an internal
@@ -334,6 +368,20 @@ the visitor's light or dark mode, and is sent with `Cache-Control: no-store`,
 change nginx's configuration. All text is HTML-escaped. Worker nodes get the page
 rendered by the controller; an older node agent falls back to its standard page
 and the response says so.
+
+#### Upgrading older installs for timed pauses
+
+Installs whose sudoers rule lists only `systemctl start/stop/restart` need one more
+line so Pause can switch a unit off at boot. Run on the Pi (and on each worker node,
+with that node's user):
+
+```bash
+echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl enable *.service, /usr/bin/systemctl disable *.service" | sudo tee /etc/sudoers.d/proxdeploy-pause >/dev/null
+sudo chmod 440 /etc/sudoers.d/proxdeploy-pause && sudo visudo -c
+```
+
+Worker nodes also need node agent 1.2.0 or newer for the 403 page, the boot
+switch-off and tunnel-direct sites.
 
 ### Health monitor and alerts
 
@@ -640,6 +688,14 @@ root credentials.
 ## Changelog
 
 ### December 2026
+- **Timed pauses, more pages, tunnel-direct sites.** `pause --until 2h` (or
+  "Resume automatically" in the sheet) resumes the site by itself; the page shows
+  a live countdown in the visitor's time zone and reloads itself when the site is
+  back. New pages: Updating, Sleeping, Private (403) and Moved (forwards after 10
+  seconds). Pausing now also switches the app off at boot, and a site whose tunnel
+  skips nginx gets its page served on the app's own port. `pause` on a paused site
+  without `--page` changes only what you pass. See
+  [Upgrading](#upgrading-older-installs-for-timed-pauses) for the sudoers line.
 - **Choose the paused page.** Five pages (paused, maintenance, coming soon,
   404, 410) with your own headline, message, "expected back" note and link.
   CLI `pause --page ...` and `pages`, a pause sheet with live preview in the

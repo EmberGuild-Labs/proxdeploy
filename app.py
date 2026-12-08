@@ -1500,7 +1500,10 @@ def resume_site(subdomain):
         return False, f"{subdomain} is not paused."
 
     log(subdomain, f"Resuming {svc_fqdn(subdomain, svc)}")
-    cleared = dict(status="online", paused_at=None, pause_page=None,
+    # Keep the page choice for the next pause (the dashboard offers it again),
+    # but not its back-at time, which only made sense for this pause.
+    remembered = {k: v for k, v in (svc.get("pause_page") or {}).items() if k != "until"} or None
+    cleared = dict(status="online", paused_at=None, pause_page=remembered,
                    pause_disabled_units=None, pause_direct_port=None)
 
     node = svc_node(svc)
