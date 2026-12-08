@@ -432,15 +432,18 @@ function renderFleet() {
   const counts = {};
   for (const s of Object.values(state.services || {})) if (!s.redirect_to) counts[s.node || BOOT.localNode] = (counts[s.node || BOOT.localNode] || 0) + 1;
   for (const n of BOOT.nodes) {
-    let online = true, cpu = null, ramU = null, ramT = null, err = null;
+    // Every Pi is shown the same way, from the same /sysinfo shape.
+    let online = true, si = null, err = null;
     if (n.local) {
-      if (state.sys) { cpu = state.sys.cpu_percent; ramU = state.sys.ram_used_mb; ramT = state.sys.ram_total_mb; }
+      si = state.sys;
     } else {
       const row = (state.nodes || []).find(x => x.name === n.name);
       online = row ? row.online : null;
       err = row && row.error;
-      if (row && row.sysinfo) { cpu = row.sysinfo.cpu_percent; ramU = row.sysinfo.ram_used_mb; ramT = row.sysinfo.ram_total_mb; }
+      si = row && row.sysinfo;
     }
+    const cpu = si ? si.cpu_percent : null, ramU = si && si.ram_used_mb, ramT = si && si.ram_total_mb;
+    const diskU = si && si.disk_used_mb, diskT = si && si.disk_total_mb;
     const st = online === false ? "s-error" : online ? "s-online" : "";
     const sites = counts[n.name] || 0;
     const body = `
@@ -454,9 +457,12 @@ function renderFleet() {
         : `<div class="meters">
             <div class="meter"><span class="k">CPU</span>${meter(cpu)}<span class="v">${cpu == null ? "—" : cpu.toFixed(0) + "%"}</span></div>
             <div class="meter"><span class="k">RAM</span>${meter(ramT ? 100 * ramU / ramT : 0)}<span class="v">${ramT ? `${fmtMB(ramU)} of ${fmtMB(ramT)}` : "—"}</span></div>
+            <div class="meter"><span class="k">Disk</span>${meter(diskT ? 100 * diskU / diskT : 0)}<span class="v">${diskT ? `${fmtMB(diskU)} of ${fmtMB(diskT)}` : "—"}</span></div>
           </div>`}`;
-    tiles.push(n.dashboard && !n.local
-      ? `<a class="tile" href="${esc(n.dashboard)}" aria-label="${esc(n.label)} dashboard">${body}</a>`
+    // Each tile opens that Pi's machine page (this Pi's is ./machine).
+    const href = n.local ? "machine" : n.dashboard;
+    tiles.push(href
+      ? `<a class="tile" href="${esc(href)}" aria-label="${esc(n.label)} machine page">${body}</a>`
       : `<div class="tile">${body}</div>`);
   }
   tiles.push(healthTileHTML());

@@ -2438,12 +2438,76 @@ def sysinfo():
     ram_used  = ram_total - ram_avail
     ram_pct   = round(100 * ram_used / ram_total, 1) if ram_total else 0.0
 
+    st = os.statvfs("/")
+    disk_total = st.f_blocks * st.f_frsize // (1024 ** 2)
+    disk_free  = st.f_bavail * st.f_frsize // (1024 ** 2)
+
+    # Same shape as a node agent's /agent/sysinfo, so the machine page and the
+    # fleet tiles show every Pi the same way.
     return jsonify({
+        "node":         LOCAL_NODE,
         "cpu_percent":  cpu_pct,
         "ram_used_mb":  ram_used,
         "ram_total_mb": ram_total,
         "ram_percent":  ram_pct,
+        "disk_used_mb": disk_total - disk_free,
+        "disk_total_mb": disk_total,
     })
+
+def _unit_active(unit):
+    try:
+        out = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=8)
+        return out.stdout.strip() == "active"
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+def tunnel_units():
+    """Every cloudflared service on this machine (one per tunnel)."""
+    try:
+        out = subprocess.run(["systemctl", "list-units", "cloudflared*.service", "--type=service",
+                              "--all", "--no-legend", "--plain"], capture_output=True, text=True, timeout=8)
+        units = sorted({line.split()[0].removesuffix(".service") for line in out.stdout.splitlines()
+                        if line.strip() and not line.split()[0].startswith("cloudflared-update")})
+        return units or ["cloudflared"]
+    except (subprocess.SubprocessError, OSError):
+        return ["cloudflared"]
+
+def tunnel_connections(unit):
+    """Edge connections registered in the tunnel's recent log, or None."""
+    try:
+        out = subprocess.run(["journalctl", "-u", unit, "-n", "200", "--no-pager", "-q"],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.count("Registered tunnel connection") or None
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+@app.route("/api/machine/health")
+@login_required
+def machine_health():
+    """This machine's serving stack, in the same shape as a node agent's
+    /agent/health (plus the controller as its own process)."""
+    with open("/proc/uptime") as f:
+        up = int(float(f.read().split()[0]))
+    tunnels = [{"unit": u, "active": _unit_active(u), "connections": tunnel_connections(u)}
+               for u in tunnel_units()]
+    return jsonify({
+        "node": LOCAL_NODE, "hostname": os.uname().nodename, "uptime_s": up,
+        "nginx": _unit_active("nginx"),
+        "cloudflared": all(t["active"] for t in tunnels),
+        "tunnel_connections": sum(t["connections"] or 0 for t in tunnels) or None,
+        "tunnels": tunnels,
+        "process": "proxdeploy", "version": "Controller",
+    })
+
+@app.route("/machine")
+@login_required
+def machine():
+    """This Pi's own page: the same machine page every node agent serves."""
+    return render_template(
+        "machine.html", node=LOCAL_NODE, hostname=os.uname().nodename, role="controller",
+        ctl=url_for("index"), static_base=url_for("static", filename=""),
+        urls={"sysinfo": url_for("sysinfo"), "health": url_for("machine_health"),
+              "resources": url_for("resources")})
 
 # ── Health monitor ────────────────────────────────────────────────────────────
 def monitor_targets():
