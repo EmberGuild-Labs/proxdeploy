@@ -52,6 +52,7 @@ Browser / CLI
 | **Redirects** | A "site" that is just a 301 to somewhere else |
 | **Convert without re-uploading** | Rename a site, move it to another domain, or turn it into a path extension — files never move |
 | **Pause / resume** | Swap a site for a page you choose (paused, maintenance, coming soon, 404, 410) with your own wording, and stop its process to free RAM |
+| **Sleep when idle** | Off by default. A site can stop itself after days without visitors and wake up when the next person opens it |
 | **Nested sites** | Deploy `api.blog.example.com` under an existing site from its card |
 | **Live logs** | Per-site log panel with an errors-and-warnings-only tab |
 | **Resource stats** | Per-site disk usage, CPU, RAM, and uptime; plus whole-machine CPU/RAM |
@@ -241,6 +242,7 @@ proxdeploy pause   <site> [page options]       show a paused page and stop its u
 proxdeploy pages                               list the pages a paused site can show
 proxdeploy pages preview <page> [options]      open a page in your browser without pausing
 proxdeploy resume  <site>                      bring a paused site back
+proxdeploy idle    <site> <days|off>           sleep when idle (1, 3, 7, 14 or 30 days; off by default)
 proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on
 proxdeploy delete  <site>                      remove site, nginx config, DNS record
 proxdeploy logs    <site> [--errors]           last 200 log lines
@@ -406,6 +408,60 @@ sudo chmod 440 /etc/sudoers.d/proxdeploy-pause && sudo visudo -c
 Worker nodes also need node agent 1.2.0 or newer for the 403 page, the boot
 switch-off and tunnel-direct sites.
 
+### Sleep when idle
+
+**Off by default for every site.** Turn it on per site in the site's settings
+(**Sleep when idle**) or with the CLI:
+
+```bash
+proxdeploy idle robotspy 7      # sleep after 7 days without visits (1, 3, 7, 14 or 30)
+proxdeploy idle robotspy off
+```
+
+When nobody has opened the site for that long, ProxDeploy pauses it the normal way
+(the app is stopped and switched off at boot) and shows a **"This site is asleep"**
+page in the site's last chosen look. The next person to open it wakes it: the page
+asks ProxDeploy to start the site, waits a few seconds and reloads into the real
+site. In the live test, RobotSpy was back within 8 seconds.
+
+How it works:
+
+- **Only for sites with an app service.** A static site uses no memory, so
+  sleeping saves nothing.
+- **What counts as a visit.** An opted-in site gets a second nginx access log,
+  `/var/log/nginx/visits-<site>.log`, holding only a timestamp per request. The
+  map in `nginx/proxdeploy-visits.conf` (installed to `/etc/nginx/conf.d/`) leaves
+  out the ProxDeploy monitor, bots, crawlers, link previews, `curl`, `wget` and
+  uptime services. ProxDeploy only reads each log's size and change time. The logs
+  are rotated with nginx's own logs, and an empty, just-rotated log is ignored.
+- **The check** runs every 10 minutes inside the back-at timer thread. Worker
+  nodes report their logs' times through `/agent/visits` (agent 1.4.0).
+- **Waking.** `POST /api/public/wake` is the only public endpoint that changes
+  anything. Its body is just the site's hostname. It can only wake a site that idle
+  sleep put to sleep, at most once every 30 seconds, and it answers the same
+  `202` whatever it does. A paused-by-hand site can't be woken this way.
+- **Bots don't wake it.** Waking needs a browser running the page's script, so
+  crawlers keep seeing the 503 page (with `Retry-After`, which search engines treat
+  as temporary).
+- **The public address.** The page has to know where to call. That's `PUBLIC_URL`
+  in `.env` (e.g. `https://deploy.example.com/`); without it, ProxDeploy uses the
+  https address the dashboard was last opened at. If it knows neither, it won't
+  turn idle sleep on, and it never puts a site to sleep it couldn't wake.
+- **Resume or pause by hand** ends the sleep: Resume starts the idle clock again,
+  and choosing a page while asleep turns it into an ordinary pause.
+  Turning idle sleep off wakes a sleeping site.
+
+#### Upgrading older installs for idle sleep
+
+`setup.sh` installs the visits config. On an existing Pi (and each worker node):
+
+```bash
+sudo install -m 644 nginx/proxdeploy-visits.conf /etc/nginx/conf.d/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Worker nodes also need node agent 1.4.0.
+
 ### Health monitor and alerts
 
 A background thread checks every site over HTTPS every 5 minutes, the way a
@@ -473,6 +529,7 @@ commented version.
 | `API_KEY` | no | Enables the CLI. Blank disables API-key auth entirely |
 | `GITHUB_TOKEN` | no | Deploy/update private repos. Redacted from logs |
 | `PUBLIC_STATUS` | no | Site keys allowed on the public status feed. Blank → endpoint 404s |
+| `PUBLIC_URL` | for idle sleep | The dashboard's public https address, which a sleeping site's page calls to wake it, e.g. `https://deploy.example.com/` |
 | `PORT` | no | Dashboard port. Default `2096` |
 | `BIND` | no | Dashboard bind address. Default `127.0.0.1` — leave it |
 | `LOCAL_LABEL` | no | What the dashboard calls this machine. Default `This Pi` |
@@ -520,6 +577,8 @@ session.
 | `POST` | `/api/pause` | `{subdomain, page?, title?, message?, eta?, link_url?, link_text?}`; on a paused site, changes its page |
 | `POST` | `/api/resume` | `{subdomain}` |
 | `GET` | `/api/pause/pages` | The page library with each page's status and default wording |
+| `POST` | `/api/idle` | `{subdomain, days}`: sleep when idle after 1, 3, 7, 14 or 30 days; `0` turns it off |
+| `POST` | `/api/public/wake` | No login. Body: a sleeping site's hostname. Wakes it (see Sleep when idle) |
 | `POST` | `/api/pause/preview` | Same options as pause; returns `{status, html}` without pausing |
 | `POST` | `/api/edit` | `{subdomain, project?, service_name?}` |
 | `POST` | `/api/ext/add` · `/ext/update` · `/ext/remove` | `{subdomain, path, repo_url?, port?}` |
@@ -542,6 +601,7 @@ proxdeploy/
 ├── monitor.py              Background uptime, encryption and certificate checks + alerts
 ├── ratelimit.py            Brute-force limits for the login form and the API key
 ├── pausepages.py           The paused-page library: validation and rendering
+├── nginx/proxdeploy-visits.conf  What counts as a visit for Sleep when idle (to /etc/nginx/conf.d/)
 ├── pause_themes/           One Jinja file per paused-page theme, plus base.html
 ├── requirements.txt        Python dependencies (flask, bcrypt, requests)
 ├── proxdeploy.service      systemd unit (setup.sh writes one for your user)
@@ -712,6 +772,12 @@ root credentials.
 ## Changelog
 
 ### December 2026
+- **Sleep when idle.** Off by default. A site can sleep after 1 to 30 days
+  without real visits and wakes when the next person opens it. `proxdeploy idle`,
+  **Sleep when idle** in site settings, `nginx/proxdeploy-visits.conf`, agent 1.4.0.
+- **Same machine page for every Pi.** `/pi1/machine` and `/pi2/` now share one
+  template with the same CPU, RAM, disk and tunnel details; Pi 1 reads its tunnel
+  connections from cloudflared's `/ready` endpoint.
 - **Themes for paused pages.** Classic (the existing look) plus Terminal, Night
   sky, Stand by, Countdown, Blueprint and Glitch. `--theme` in the CLI, **Look**
   in the pause sheet with the live preview. Themes live in `pause_themes/`.
