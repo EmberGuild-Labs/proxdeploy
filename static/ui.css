@@ -159,6 +159,7 @@ button, input, select, textarea { font: inherit; color: inherit; letter-spacing:
 .btn:hover { background: var(--fill-strong); text-decoration: none; }
 .btn:active { transform: scale(0.97); transition-duration: 60ms; }
 .btn:disabled { opacity: 0.45; cursor: default; transform: none; }
+.input:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn.primary { background: var(--tint-fill); color: var(--on-tint); font-weight: 600; }
 .btn.primary:hover { background: color-mix(in srgb, var(--tint-fill) 88%, black); }
 .btn.plain { background: transparent; color: var(--tint); padding: 0 8px; }

@@ -1067,15 +1067,18 @@ function renderSite(first) {
 
       ${redirect ? "" : `
       <div class="fset">
-        <h3 class="fset-title"><label for="s-idle">Sleep when idle</label></h3>
+        <h3 class="fset-title">${s.service_name ? `<label for="s-idle">Sleep when idle</label>` : "Sleep when idle"}</h3>
         <p class="help" id="s-idle-help">Stop the app after a stretch without visitors to save memory. The next person to open the site sees a short "waking up" page, and the site is back in a few seconds. Bots and uptime checks don't count as visits, and they don't wake it.</p>
+        ${s.service_name ? `
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-          <select class="input" id="s-idle" aria-describedby="s-idle-help s-idle-note" style="width:auto" ${s.service_name ? "" : "disabled"}>
+          <select class="input" id="s-idle" aria-describedby="s-idle-help s-idle-note" style="width:auto">
             <option value="0">Off</option>
             ${[1, 3, 7, 14, 30].map(d => `<option value="${d}">After ${d} day${d > 1 ? "s" : ""} without visits</option>`).join("")}
           </select>
           <span class="help" id="s-idle-note" style="margin:0"></span>
-        </div>
+        </div>` : noticeHTML("", s.port
+          ? "Not available yet: set this site's systemd service in Settings above, so there's an app to stop."
+          : "Not needed: this site is static files, which use no memory while nobody visits.")}
       </div>`}
 
       ${exts ? `
@@ -1141,8 +1144,7 @@ function renderSite(first) {
   const idleNote = $("#s-idle-note");
   if (idleNote) {
     const when = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-    idleNote.textContent = !s.service_name ? "Set a systemd service first: without one there's nothing to stop."
-      : paused && s.idle_slept ? "Asleep now. It wakes when someone opens it."
+    idleNote.textContent = paused && s.idle_slept ? "Asleep now. It wakes when someone opens it."
       : s.idle_sleep_days && s.last_visit ? `Last visit ${when(s.last_visit)}`
       : "";
   }
