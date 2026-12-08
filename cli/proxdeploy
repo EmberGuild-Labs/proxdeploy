@@ -168,6 +168,8 @@ def cmd_status(args, cfg):
     print(rule + "-" * 32)
     for name, svc in sorted(result.items()):
         status = svc.get("status", "unknown")
+        if status == "paused" and svc.get("idle_slept"):
+            status = "asleep"
         # The server resolves the hostname for us (older records have no
         # domain field, so never rebuild it from the key here).
         host = svc.get("fqdn") or (f"{name}.{default_domain}" if default_domain else name)

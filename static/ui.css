@@ -31,6 +31,7 @@
   --orange: #8a3b00;   --orange-dot: #ff9500;
   --red:    #c00013;   --red-dot:    #ff3b30;
   --blue:   #0055c4;   --blue-dot:   #007aff;
+  --indigo: #4338ca;   --indigo-dot: #6366f1;
 
   --thumb:       #ffffff;
   --chrome:      rgba(245, 245, 247, 0.72);
@@ -75,6 +76,7 @@
     --orange: #ff9f0a;   --orange-dot: #ff9f0a;
     --red:    #ff6961;   --red-dot:    #ff453a;
     --blue:   #409cff;   --blue-dot:   #0a84ff;
+    --indigo: #a5b4fc;   --indigo-dot: #818cf8;
 
     --thumb:     #636366;
     --chrome:    rgba(22, 22, 24, 0.72);
@@ -242,6 +244,7 @@ select.input {
 .s-online  .dot, .dot.s-online  { background: var(--green-dot); }
 .s-paused  .dot, .dot.s-paused  { background: var(--orange-dot); }
 .s-error   .dot, .dot.s-error   { background: var(--red-dot); }
+.s-asleep  .dot, .dot.s-asleep  { background: var(--indigo-dot); }
 .s-deploying .dot, .s-updating .dot, .dot.s-busy { background: var(--blue-dot); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.35; } }
 
@@ -253,6 +256,7 @@ select.input {
 .badge.s-online  { background: color-mix(in srgb, var(--green-dot) 14%, transparent); color: var(--green); }
 .badge.s-paused  { background: color-mix(in srgb, var(--orange-dot) 16%, transparent); color: var(--orange); }
 .badge.s-error   { background: color-mix(in srgb, var(--red-dot) 14%, transparent); color: var(--red); }
+.badge.s-asleep  { background: color-mix(in srgb, var(--indigo-dot) 14%, transparent); color: var(--indigo); }
 .badge.s-deploying, .badge.s-updating { background: color-mix(in srgb, var(--blue-dot) 14%, transparent); color: var(--blue); }
 .chip {
   display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 5px;

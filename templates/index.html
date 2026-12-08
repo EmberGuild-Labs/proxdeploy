@@ -59,6 +59,7 @@
         <option value="all">All statuses</option>
         <option value="online">Online</option>
         <option value="paused">Paused</option>
+        <option value="asleep">Asleep</option>
         <option value="attention">Needs attention</option>
       </select>
     </label>
@@ -559,10 +560,16 @@ function sortKeys(keys) {
   return keys.sort((a, b) => cmp(a, b) || a.localeCompare(b));
 }
 
+// A site put to sleep (by idle sleep or Sleep now) is stored as paused, but it
+// wakes by itself, so the list shows it as its own state.
+const isAsleep = s => s.status === "paused" && !!s.idle_slept;
+const shownStatus = s => isAsleep(s) ? "asleep" : s.status;
+
 function matches(k) {
   const s = svcOf(k);
   if (state.filter === "online" && s.status !== "online") return false;
-  if (state.filter === "paused" && s.status !== "paused") return false;
+  if (state.filter === "paused" && shownStatus(s) !== "paused") return false;
+  if (state.filter === "asleep" && !isAsleep(s)) return false;
   if (state.filter === "attention" && !needsAttention(k)) return false;
   if (!state.q) return true;
   const hay = [k, fqdnOf(k), s.repo_url, s.project, s.redirect_to, s.service_name, nodeLabel(nodeOf(k))].join(" ").toLowerCase();
@@ -586,7 +593,7 @@ function rowHTML(k) {
     if (s.service_name && r.unit_active === false && !paused) bits.unshift(`<span class="warn">App stopped</span>`);
     const back = paused && s.pause_page && s.pause_page.until ? fmtBackAt(s.pause_page.until) : "";
     if (back) bits.unshift(`<span>Resumes <b>${esc(back)}</b></span>`);
-    if (paused && s.idle_slept) bits.unshift(`<span>Asleep, wakes when opened</span>`);
+    if (isAsleep(s)) bits.unshift(`<span>Wakes when opened</span>`);
     const hp = healthProblem(k); if (hp) bits.unshift(`<span class="warn">${esc(hp)}</span>`);
     const exts = Object.keys(s.extensions || {});
     if (exts.length) bits.push(`<span>${exts.map(p => "/" + esc(p)).join(" ")}</span>`);
@@ -594,10 +601,10 @@ function rowHTML(k) {
   }
   // The monitor knows better than the stored status whether visitors get an answer.
   const down = !paused && (healthOf(k) || {}).state === "down";
-  const shown = down ? "error" : s.status;
+  const shown = down ? "error" : shownStatus(s);
   return `<div class="row ${paused ? "paused" : ""} s-${esc(shown)}" data-key="${esc(k)}">
     <div class="row-main">
-      <span class="dot" title="${esc(down ? "Down" : statusLabel(s.status))}"></span>
+      <span class="dot" title="${esc(down ? "Down" : statusLabel(shown))}"></span>
       <div class="row-text">
         <button class="row-name" data-act="open" data-fid="open:${esc(k)}"><span>${esc(labelOf(k) || fqdnOf(k))}</span>${node}</button>
         <a class="row-url" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(fqdnOf(k))}">${esc(fqdnOf(k))}</a>
@@ -605,7 +612,7 @@ function rowHTML(k) {
     </div>
     <div class="row-meta">${meta}</div>
     <div class="row-actions">
-      ${down ? `<span class="badge s-error"><span class="dot"></span>Down</span>` : badge(s.status)}
+      ${down ? `<span class="badge s-error"><span class="dot"></span>Down</span>` : badge(shown)}
       ${s.redirect_to ? "" : `<button class="icon-btn" data-act="logs" data-fid="logs:${esc(k)}" aria-label="Logs for ${esc(fqdnOf(k))}" title="Logs">${icon("logs")}</button>`}
       <button class="icon-btn" data-act="menu" data-fid="menu:${esc(k)}" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for ${esc(fqdnOf(k))}">${icon("more")}</button>
     </div>
@@ -622,10 +629,12 @@ function render() {
   $("#n-redirects").textContent = redirs.length || "";
 
   const online = sites.filter(k => S[k].status === "online").length;
-  const paused = sites.filter(k => S[k].status === "paused").length;
+  const asleep = sites.filter(k => isAsleep(S[k])).length;
+  const paused = sites.filter(k => S[k].status === "paused").length - asleep;
   const attn = all.filter(needsAttention).length;
   const parts = [`${sites.length} site${sites.length === 1 ? "" : "s"}`, `${online} online`];
   if (paused) parts.push(`${paused} paused`);
+  if (asleep) parts.push(`${asleep} asleep`);
   if (attn) parts.push(`${attn} need${attn === 1 ? "s" : ""} attention`);
   if (redirs.length) parts.push(`${redirs.length} redirect${redirs.length === 1 ? "" : "s"}`);
   $("#summary").textContent = parts.join(" · ");
@@ -1093,7 +1102,7 @@ function renderSite(first) {
   const paused = s.status === "paused", busyNow = BUSY.has(s.status), remote = isRemote(k), redirect = !!s.redirect_to;
 
   $("#s-title").textContent = fqdnOf(k);
-  $("#s-sub").innerHTML = `${badge(s.status)} ${remote ? `<span class="chip">${esc(nodeLabel(nodeOf(k)))}</span>` : ""}
+  $("#s-sub").innerHTML = `${badge(shownStatus(s))} ${remote ? `<span class="chip">${esc(nodeLabel(nodeOf(k)))}</span>` : ""}
     <a href="https://${esc(fqdnOf(k))}" target="_blank" rel="noopener" style="margin-left:6px">Open ${icon("external", 'style="width:13px;height:13px;vertical-align:-2px"')}</a>`;
 
   // Only rebuild the form body on open — polling re-renders would wipe typing.
@@ -1257,7 +1266,7 @@ function renderSite(first) {
     const kids = Object.keys(state.services).filter(n => n !== k && fqdnOf(n).endsWith("." + fqdnOf(k))).sort();
     patch($("#s-kids"), kids.map(n => `<div class="item">
         <span class="dot s-${esc(svcOf(n).status)}" style="margin-right:2px"></span>
-        <div class="grow"><div class="t">${esc(fqdnOf(n))}</div><div class="s">${esc(statusLabel(svcOf(n).status))}</div></div>
+        <div class="grow"><div class="t">${esc(fqdnOf(n))}</div><div class="s">${esc(statusLabel(shownStatus(svcOf(n))))}</div></div>
         <button class="icon-btn" data-kid="${esc(n)}" data-fid="kid:${esc(n)}" aria-label="Open ${esc(fqdnOf(n))}">${icon("chevronR")}</button>
       </div>`).join("") || `<div class="none">No nested sites.</div>`);
   }
