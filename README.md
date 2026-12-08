@@ -243,6 +243,7 @@ proxdeploy pages                               list the pages a paused site can 
 proxdeploy pages preview <page> [options]      open a page in your browser without pausing
 proxdeploy resume  <site>                      bring a paused site back
 proxdeploy idle    <site> <days|off>           sleep when idle (1, 3, 7, 14 or 30 days; off by default)
+proxdeploy sleep   <site>                      sleep now; the next visitor wakes it
 proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on
 proxdeploy delete  <site>                      remove site, nginx config, DNS record
 proxdeploy logs    <site> [--errors]           last 200 log lines
@@ -419,10 +420,16 @@ proxdeploy idle robotspy off
 ```
 
 When nobody has opened the site for that long, ProxDeploy pauses it the normal way
-(the app is stopped and switched off at boot) and shows a **"This site is asleep"**
-page in the site's last chosen look. The next person to open it wakes it: the page
-asks ProxDeploy to start the site, waits a few seconds and reloads into the real
-site. In the live test, RobotSpy was back within 8 seconds.
+(the app is stopped and switched off at boot) and shows a **"Getting things ready
+for you"** page in the site's last chosen look. The next person to open it wakes it:
+the page asks ProxDeploy to start the site, shows "Starting up... 3 s" while it
+waits, then "Ready. Opening the site." and reloads into it. In the live test,
+RobotSpy was back within 8 seconds.
+
+**Sleep now.** To put an app to sleep straight away, without waiting, use **Sleep
+now** in the site's settings, **Sleep until visited** in its row menu, or
+`proxdeploy sleep <site>`. It works whether idle sleep is on or not; the next
+visitor wakes it the same way. Resume wakes it by hand.
 
 How it works:
 
@@ -577,6 +584,7 @@ session.
 | `POST` | `/api/pause` | `{subdomain, page?, title?, message?, eta?, link_url?, link_text?}`; on a paused site, changes its page |
 | `POST` | `/api/resume` | `{subdomain}` |
 | `GET` | `/api/pause/pages` | The page library with each page's status and default wording |
+| `POST` | `/api/sleep` | `{subdomain}`: put an app to sleep now; the next visitor wakes it |
 | `POST` | `/api/idle` | `{subdomain, days}`: sleep when idle after 1, 3, 7, 14 or 30 days; `0` turns it off |
 | `POST` | `/api/public/wake` | No login. Body: a sleeping site's hostname. Wakes it (see Sleep when idle) |
 | `POST` | `/api/pause/preview` | Same options as pause; returns `{status, html}` without pausing |
@@ -772,6 +780,8 @@ root credentials.
 ## Changelog
 
 ### December 2026
+- **Sleep now** (`proxdeploy sleep`, a button in site settings) and a friendlier
+  wake page: "Getting things ready for you" with a live "Starting up" line.
 - **Sleep when idle.** Off by default. A site can sleep after 1 to 30 days
   without real visits and wakes when the next person opens it. `proxdeploy idle`,
   **Sleep when idle** in site settings, `nginx/proxdeploy-visits.conf`, agent 1.4.0.
