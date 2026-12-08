@@ -1622,12 +1622,17 @@ def pause_message(subdomain, already, page_name, node=None, opts=None, direct=No
     return msg + note
 
 def check_direct_answer(port, fqdn, status):
-    """After a reload, make sure nginx really took over the app's port."""
-    try:
-        r = requests.get(f"http://127.0.0.1:{port}/", headers={"Host": fqdn}, timeout=5, allow_redirects=False)
-        return r.status_code == status
-    except requests.RequestException:
-        return False
+    """After a reload, make sure nginx really took over the app's port. A
+    reload is graceful, so old workers may answer for a moment: retry briefly."""
+    for attempt in range(8):
+        try:
+            r = requests.get(f"http://127.0.0.1:{port}/", headers={"Host": fqdn}, timeout=5, allow_redirects=False)
+            if r.status_code == status:
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(0.5)
+    return False
 
 @app.route("/api/pause", methods=["POST"])
 @login_required
