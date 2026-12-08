@@ -83,8 +83,8 @@ h1 {
 {% for p in paragraphs %}
   <p class="msg">{{ p }}</p>
 {% endfor %}
-{% if until %}
-  <p class="soon" id="soon" aria-live="polite"></p>
+{% if until or wake %}
+  <p class="soon" id="soon" aria-live="polite">{{ soon_text }}</p>
 {% endif %}
 {% if forward %}
   <p class="soon" id="fwd" aria-live="polite">Taking you there in {{ forward }} seconds.</p>

@@ -218,6 +218,8 @@ h1 { margin: 0 0 16px; font-weight: 600; font-size: 36px; line-height: 40px; let
     <p class="live">in {% if left.d %}<b data-cd="d">{{ left.d }}</b> d {% endif %}<b data-cd="h">{{ left.h }}</b> h <b data-cd="m">{{ left.m }}</b> m</p>
   </div>
   <p class="soon" id="soon" aria-live="polite"></p>
+{% elif wake %}
+  <p class="soon" id="soon" aria-live="polite">{{ soon_text }}</p>
 {% elif eta %}
   <p class="pill">Expected back<b>{{ eta }}</b></p>
 {% endif %}

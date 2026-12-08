@@ -91,8 +91,8 @@ h1 {
 {% if eta %}
   <p class="eta"><span>Expected back</span>{% if until %}<time id="until" datetime="{{ until }}">{{ eta }}</time>{% else %}{{ eta }}{% endif %}</p>
 {% endif %}
-{% if until %}
-  <p class="soon" id="soon" aria-live="polite"></p>
+{% if until or wake %}
+  <p class="soon" id="soon" aria-live="polite">{{ soon_text }}</p>
 {% endif %}
 {% if forward %}
   <p class="soon" id="fwd" aria-live="polite">Taking you there in {{ forward }} seconds.</p>

@@ -35,6 +35,8 @@ reduced-motion rule, the "no animation in previews" rule, and the script below.
 | `link_url`, `link_text` | One optional button. `arrow` is a ready inline SVG arrow. |
 | `forward` | Seconds before the Moved page forwards to `link_url`, or empty. |
 | `animate` / `live` | False in the dashboard preview (no motion, no script). |
+| `wake` | True on a page shown because the site fell asleep when idle. Render `#soon` (with `{{ soon_text }}` inside) when `until or wake`. |
+| `soon_text` | Text for `#soon` before the script runs (the no-script message on a sleeping site), else empty. |
 
 ### Hooks the shared script fills (only when `until` or `forward` is set)
 
@@ -45,6 +47,7 @@ reduced-motion rule, the "no animation in previews" rule, and the script below.
 | any `[data-cd="d|h|m|s"]` | Live days / hours / minutes / seconds (seeded from `left`). Ticks every second when present. |
 | `html.is-due` | Added when the time has passed; the page then reloads itself. |
 | `<p id="fwd" aria-live="polite">` | The Moved page's "Taking you there in 9 seconds." |
+| `#soon` on a `wake` page | "Waking it up…", then the page reloads once the site answers. |
 
 ### Rules
 

@@ -709,7 +709,22 @@ def _ext_location_blocks(extensions):
     }}""")
     return "".join(parts)
 
-def write_nginx_config(key, fqdn, web_root, port=None, extensions=None):
+# Visit logs for idle sleep. The map and log format live in this file (setup.sh
+# installs it); a vhost must not name them without it, or nginx -t fails.
+VISITS_CONF = "/etc/nginx/conf.d/proxdeploy-visits.conf"
+VISITS_DIR = "/var/log/nginx"
+
+def visit_log_path(key):
+    return os.path.join(VISITS_DIR, f"visits-{key}.log")
+
+def visit_log_lines(key, track):
+    if not track or not os.path.exists(VISITS_CONF):
+        return ""
+    # A server-level access_log replaces the inherited one, so name both.
+    return (f"\n    access_log /var/log/nginx/access.log;"
+            f"\n    access_log {visit_log_path(key)} pd_visit if=$pd_visit;\n")
+
+def write_nginx_config(key, fqdn, web_root, port=None, extensions=None, track_visits=False):
     """
     Static sites: serve from web_root.
     Dynamic sites (port set): reverse-proxy to localhost:port.
@@ -720,11 +735,12 @@ def write_nginx_config(key, fqdn, web_root, port=None, extensions=None):
     for any site that isn't on the default domain.
     """
     ext_blocks = _ext_location_blocks(extensions)
+    visits = visit_log_lines(key, track_visits)
     if port:
         block = f"""server {{
     listen 80;
     server_name {fqdn};
-{ext_blocks}
+{visits}{ext_blocks}
 
     location / {{
         proxy_pass http://127.0.0.1:{port};
@@ -738,7 +754,7 @@ def write_nginx_config(key, fqdn, web_root, port=None, extensions=None):
         block = f"""server {{
     listen 80;
     server_name {fqdn};
-
+{visits}
     root {web_root};
     index index.html index.htm;
 
@@ -813,6 +829,7 @@ def write_site_config(key, svc):
         svc.get("web_root", f"{WWW_ROOT}/{key}"),
         port=int(svc["port"]) if svc.get("port") else None,
         extensions=svc.get("extensions") or {},
+        track_visits=bool(svc.get("idle_sleep_days")),
     )
 
 def pause_page_path(key):
@@ -864,9 +881,17 @@ def direct_tunnel_port(fqdn):
                 return int(port)
     return None
 
+def render_pause_page(opts, fqdn, preview=False):
+    """pausepages.render, plus the wake address for a site asleep after no visits."""
+    wake = None
+    if (opts or {}).get("page") == IDLE_PAGE:
+        base = public_url()
+        wake = base + "api/public/wake" if base else None
+    return pausepages.render(opts, fqdn, preview=preview, wake_url=wake)
+
 def write_paused_config(key, fqdn, opts=None, direct_port=None):
     """Swap the site's nginx config for its paused page (see pausepages.py)."""
-    status, html = pausepages.render(opts, fqdn)
+    status, html = render_pause_page(opts, fqdn)
     try:
         os.makedirs(PAUSE_DIR, mode=0o755, exist_ok=True)
         path = pause_page_path(key)
@@ -966,6 +991,10 @@ def login_required(f):
 @login_required
 def index():
     cfg = load_config()
+    root = request.url_root
+    if root.startswith("https://") and cfg.get("public_url") != root:
+        cfg["public_url"] = root
+        save_config(cfg)
     services = cfg.get("services", {})
     # Legacy records predate the domain/fqdn fields — fill them in for the
     # template so the UI never has to guess a hostname.
@@ -1358,6 +1387,16 @@ def start_units_after_pause(svc, name):
             ok = started
     return ok
 
+IDLE_PAGE = "waking"
+
+def idle_fields(svc, idle):
+    """What a pause records about idle sleep. Asleep: remember the page the
+    owner had picked, to offer again after waking. A pause by hand ends sleep."""
+    if idle:
+        prev = svc.get("pause_page") if svc.get("status") != "paused" else svc.get("idle_prev_page")
+        return {"idle_slept": True, "idle_prev_page": prev}
+    return {"idle_slept": None, "idle_prev_page": None}
+
 def pause_message(subdomain, already, page_name, node=None, opts=None, direct=None, note=""):
     where = f" on {node}" if node else ""
     msg = f"{subdomain} {'page updated' if already else 'paused'}{where} ({page_name})."
@@ -1380,30 +1419,36 @@ def check_direct_answer(port, fqdn, status):
 @app.route("/api/pause", methods=["POST"])
 @login_required
 def pause():
+    return jsonify(do_pause(request.json or {}))
+
+def do_pause(data, idle=False):
     """Pause a site, or change the page of a site that is already paused.
+    Returns {"ok": ..., "message"/"error": ...}. idle: ProxDeploy is putting
+    the site to sleep after no visits (shows the wake page).
 
     Optional body keys choose the page (see pausepages.py): page, title,
     message, eta, link_url, link_text, until. Without them the default page is
     used, or, for an already paused site, nothing is changed. For an already
     paused site, a request without `page` changes only the keys it sends (so
     `until` alone moves the back-at time; an empty `until` clears it)."""
-    data = request.json or {}
     subdomain, svc, err = get_service_or_error(data)
     if err:
-        return err
+        return err.get_json() if hasattr(err, "get_json") else {"ok": False, "error": "Unknown site."}
     already = svc.get("status") == "paused"
     if already and not pausepages.has_page_options(data) and "until" not in data:
-        return jsonify({"ok": False, "error": f"{subdomain} is already paused. Pass page options to change its page."})
+        return {"ok": False, "error": f"{subdomain} is already paused. Pass page options to change its page."}
     if already and not data.get("page"):
         merged = dict(svc.get("pause_page") or {})
+        if merged.get("page") == IDLE_PAGE and not idle:   # asleep: start from the owner's page
+            merged = dict(svc.get("idle_prev_page") or {})
         if "until" not in data and pausepages.until_of(merged) and \
                 pausepages.until_of(merged) <= datetime.now(timezone.utc):
             merged.pop("until")      # a back-at time that already passed
         merged.update({k: data[k] for k in pausepages.OPTION_KEYS if k in data})
         data = merged
-    opts, perr = pausepages.clean_options(data)
+    opts, perr = pausepages.clean_options(data, allow_hidden=idle)
     if perr:
-        return jsonify({"ok": False, "error": perr})
+        return {"ok": False, "error": perr}
     fqdn = svc_fqdn(subdomain, svc)
     page_name = pausepages.PAGES[opts["page"]]["name"]
     paused_at = svc.get("paused_at") if already else datetime.now().isoformat()
@@ -1412,20 +1457,21 @@ def pause():
 
     node = svc_node(svc)
     if is_remote(node):
-        status, html = pausepages.render(opts, fqdn)
+        status, html = render_pause_page(opts, fqdn)
         ok, res = node_api(node, "POST", "/agent/pause", {"key": subdomain, "status": status, "html": html})
         if not ok:
             log(subdomain, f"Node '{node}' could not pause the site: {res}", "ERROR")
-            return jsonify({"ok": False, "error": res})
-        update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts)
+            return {"ok": False, "error": res}
+        update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts,
+                       **idle_fields(svc, idle))
         res = res if isinstance(res, dict) else {}
         note = "" if res.get("page") else \
                f" Node '{node}' runs an older agent, so it shows its standard paused page."
         if res.get("warning"):
             note += " " + res["warning"]
         log(subdomain, f"Paused page set: {page_name}." + note)
-        return jsonify({"ok": True, "message": pause_message(subdomain, already, page_name, node, opts,
-                                                             res.get("direct_port"), note)})
+        return {"ok": True, "message": pause_message(subdomain, already, page_name, node, opts,
+                                                             res.get("direct_port"), note)}
 
     direct = direct_tunnel_port(fqdn)
     disabled = list(svc.get("pause_disabled_units") or []) if already else []
@@ -1452,13 +1498,13 @@ def pause():
     except Exception as e:
         log(subdomain, f"Failed to write paused config: {e}", "ERROR")
         roll_back()
-        return jsonify({"ok": False, "error": f"Could not write the paused page: {e}"})
+        return {"ok": False, "error": f"Could not write the paused page: {e}"}
 
     ok, _ = reload_nginx(subdomain)
     if not ok:
         log(subdomain, "Nginx rejected paused config — rolling back.", "ERROR")
         roll_back()
-        return jsonify({"ok": False, "error": "Nginx reload failed — pause rolled back."})
+        return {"ok": False, "error": "Nginx reload failed — pause rolled back."}
 
     note = ""
     if direct and not check_direct_answer(direct, fqdn, pausepages.status_of(opts)):
@@ -1466,9 +1512,9 @@ def pause():
                 " so visitors may see Cloudflare's error page instead.")
         log(subdomain, note.strip(), "WARN")
     update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts,
-                   pause_disabled_units=disabled, pause_direct_port=direct)
+                   pause_disabled_units=disabled, pause_direct_port=direct, **idle_fields(svc, idle))
     log(subdomain, f"Paused page set: {page_name} — visitors now see it.")
-    return jsonify({"ok": True, "message": pause_message(subdomain, already, page_name, None, opts, direct, note)})
+    return {"ok": True, "message": pause_message(subdomain, already, page_name, None, opts, direct, note)}
 
 @app.route("/api/pause/pages")
 @login_required
@@ -1503,9 +1549,13 @@ def resume_site(subdomain):
     log(subdomain, f"Resuming {svc_fqdn(subdomain, svc)}")
     # Keep the page choice for the next pause (the dashboard offers it again),
     # but not its back-at time, which only made sense for this pause.
-    remembered = {k: v for k, v in (svc.get("pause_page") or {}).items() if k != "until"} or None
+    page = svc.get("idle_prev_page") if svc.get("idle_slept") else svc.get("pause_page")
+    remembered = {k: v for k, v in (page or {}).items() if k != "until"} or None
     cleared = dict(status="online", paused_at=None, pause_page=remembered,
-                   pause_disabled_units=None, pause_direct_port=None)
+                   pause_disabled_units=None, pause_direct_port=None,
+                   idle_slept=None, idle_prev_page=None)
+    if svc.get("idle_sleep_days"):   # start the idle clock again
+        cleared["last_visit"] = time.time()
 
     node = svc_node(svc)
     if is_remote(node):
@@ -1571,12 +1621,177 @@ def resume_due_sites(now=None):
             _retry_after[key] = time.monotonic() + 300
             log(key, f"Timed resume failed, retrying in 5 minutes: {msg}", "ERROR")
 
+# ── Idle sleep ────────────────────────────────────────────────────────────────
+# Off by default. A site with idle_sleep_days set logs real visits (browsers,
+# not bots or the monitor; see VISITS_CONF). When none has come for that many
+# days, it is paused with a "waking" page whose script asks
+# /api/public/wake to start it again, and reloads once it answers.
+IDLE_CHOICES = (1, 3, 7, 14, 30)
+IDLE_CHECK_EVERY = 600
+WAKE_THROTTLE = 30
+_last_wake = {}
+
+def public_url():
+    """The controller's public address, which wake pages call. PUBLIC_URL in
+    .env, else the address the dashboard was last opened at."""
+    url = (os.environ.get("PUBLIC_URL") or load_config().get("public_url") or "").strip()
+    if not url.startswith("https://"):
+        return ""
+    return url if url.endswith("/") else url + "/"
+
+def _stat_visits(path):
+    try:
+        st = os.stat(path)
+        return {"size": st.st_size, "mtime": st.st_mtime}
+    except OSError:
+        return None
+
+def visit_times():
+    """{site: {size, mtime}} for every site with idle sleep on, local and remote."""
+    services = load_config().get("services", {})
+    out, remote = {}, {}
+    for key, svc in services.items():
+        if not svc.get("idle_sleep_days"):
+            continue
+        node = svc_node(svc)
+        if is_remote(node):
+            remote.setdefault(node, []).append(key)
+        else:
+            out[key] = _stat_visits(visit_log_path(key))
+    for node, keys in remote.items():
+        ok, res = node_api(node, "GET", "/agent/visits", timeout=10)
+        got = (res or {}).get("visits", {}) if ok and isinstance(res, dict) else {}
+        for key in keys:
+            out[key] = got.get(key)
+    return out
+
+def check_idle_sites(now=None):
+    """Note new visits, and put to sleep sites that had none for long enough."""
+    now = now or time.time()
+    services = load_config().get("services", {})
+    times = visit_times()
+    for key, svc in services.items():
+        days = svc.get("idle_sleep_days")
+        if not days or svc.get("status") != "online":
+            continue
+        last = svc.get("last_visit") or now
+        seen = times.get(key)
+        # An empty file is one logrotate just made: it says nothing about visits.
+        if seen and seen["size"] > 0 and seen["mtime"] > last:
+            last = seen["mtime"]
+            update_service(key, last_visit=last)
+        elif not svc.get("last_visit"):
+            update_service(key, last_visit=now)
+        if now - last < days * 86400:
+            continue
+        if not public_url():
+            continue          # nothing could wake it: stay up
+        theme = (svc.get("pause_page") or {}).get("theme")
+        log(key, f"No visits for {days} day{'s' if days != 1 else ''} — going to sleep until someone opens it.")
+        res = do_pause({"subdomain": key, "page": IDLE_PAGE, **({"theme": theme} if theme else {})}, idle=True)
+        if not res.get("ok"):
+            log(key, f"Could not go to sleep: {res.get('error')}", "ERROR")
+            update_service(key, last_visit=now)   # try again after another full period
+
+def wake_site(key):
+    try:
+        ok, msg = resume_site(key)
+        log(key, "Woken by a visitor." if ok else f"Could not wake up: {msg}", "INFO" if ok else "ERROR")
+    except Exception as e:
+        log(key, f"Could not wake up: {e}", "ERROR")
+
+@app.route("/api/public/wake", methods=["POST", "OPTIONS"])
+def public_wake():
+    """Called by a sleeping site's page in the visitor's browser (no login).
+    Body: the site's hostname. It can only wake a site that idle sleep put to
+    sleep, at most once every WAKE_THROTTLE seconds, and says nothing back."""
+    resp = jsonify({"ok": True})
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    if request.method == "OPTIONS":
+        return resp, 204
+    raw = request.get_data(cache=False, as_text=True)[:300].strip()
+    if raw.startswith("{"):
+        try:
+            raw = str((json.loads(raw) or {}).get("fqdn") or "")
+        except ValueError:
+            raw = ""
+    fqdn = raw.lower()
+    for key, svc in load_config().get("services", {}).items():
+        if svc_fqdn(key, svc).lower() != fqdn:
+            continue
+        if svc.get("status") == "paused" and svc.get("idle_slept"):
+            now = time.monotonic()
+            with _wake_lock:
+                if now - _last_wake.get(key, -WAKE_THROTTLE) >= WAKE_THROTTLE:
+                    _last_wake[key] = now
+                    threading.Thread(target=wake_site, args=(key,), daemon=True).start()
+        break
+    return resp, 202
+
+_wake_lock = threading.Lock()
+
+@app.route("/api/idle", methods=["POST"])
+@login_required
+def idle_setting():
+    """Turn idle sleep on (days: 1, 3, 7, 14 or 30) or off (0) for one site."""
+    data = request.json or {}
+    subdomain, svc, err = get_service_or_error(data)
+    if err:
+        return err
+    try:
+        days = int(data.get("days") or 0)
+    except (TypeError, ValueError):
+        days = -1
+    if days and days not in IDLE_CHOICES:
+        return jsonify({"ok": False, "error": f"Choose one of {', '.join(map(str, IDLE_CHOICES))} days, or 0 for off."})
+    if days:
+        if svc.get("redirect_to"):
+            return jsonify({"ok": False, "error": "A redirect has nothing to put to sleep."})
+        if not svc.get("service_name"):
+            return jsonify({"ok": False, "error": f"{subdomain} has no app service to stop, so sleeping saves nothing."})
+        if not public_url():
+            return jsonify({"ok": False, "error": "ProxDeploy doesn't know its public address yet, so a sleeping "
+                            "site couldn't wake. Set PUBLIC_URL in .env (e.g. https://deploy.example.com/)."})
+    node = svc_node(svc)
+    was = svc.get("idle_sleep_days")
+    fields = {"idle_sleep_days": days or None, "last_visit": time.time() if days else None}
+    if bool(days) != bool(was):
+        if is_remote(node):
+            ok, res = node_api(node, "POST", "/agent/idle", {"key": subdomain, "enabled": bool(days)})
+            if not ok:
+                msg = res if "404" not in str(res) else f"Node '{node}' runs an older agent without idle sleep."
+                return jsonify({"ok": False, "error": msg})
+        else:
+            if days and not os.path.exists(VISITS_CONF):
+                return jsonify({"ok": False, "error": f"This Pi can't log visits yet: {VISITS_CONF} is missing (see the README)."})
+            update_service(subdomain, **fields)
+            if svc.get("status") != "paused":
+                if not regen_config_with_rollback(subdomain, load_config()["services"][subdomain]):
+                    update_service(subdomain, idle_sleep_days=was, last_visit=svc.get("last_visit"))
+                    return jsonify({"ok": False, "error": "Nginx rejected the change, so it was undone."})
+    update_service(subdomain, **fields)
+    if not days and svc.get("idle_slept") and svc.get("status") == "paused":
+        resume_site(subdomain)   # asleep, and sleeping is now off: wake it
+    log(subdomain, f"Idle sleep {'on: sleeps after ' + str(days) + ' day' + ('s' if days != 1 else '') + ' without visits' if days else 'off'}.")
+    return jsonify({"ok": True, "message": f"{subdomain}: " + (
+        f"sleeps after {days} day{'s' if days != 1 else ''} without visits, and wakes when someone opens it."
+        if days else "idle sleep is off.")})
+
 def _resume_timer_loop():
+    next_idle = time.monotonic() + 60
     while True:
         try:
             resume_due_sites()
         except Exception as e:
             print(f"resume timer: {e}", flush=True)
+        if time.monotonic() >= next_idle:
+            next_idle = time.monotonic() + IDLE_CHECK_EVERY
+            try:
+                with app.app_context():
+                    check_idle_sites()
+            except Exception as e:
+                print(f"idle check: {e}", flush=True)
         time.sleep(20)
 
 def start_resume_timer():
@@ -2481,6 +2696,17 @@ def tunnel_connections(unit):
     except (subprocess.SubprocessError, OSError):
         return None
 
+def ready_connections():
+    for port in range(20241, 20246):
+        try:
+            r = requests.get(f"http://127.0.0.1:{port}/ready", timeout=1)
+            n = r.json().get("readyConnections")
+            if isinstance(n, int):
+                return n or None
+        except (requests.RequestException, ValueError):
+            continue
+    return None
+
 @app.route("/api/machine/health")
 @login_required
 def machine_health():
@@ -2488,8 +2714,14 @@ def machine_health():
     /agent/health (plus the controller as its own process)."""
     with open("/proc/uptime") as f:
         up = int(float(f.read().split()[0]))
+    units = tunnel_units()
     tunnels = [{"unit": u, "active": _unit_active(u), "connections": tunnel_connections(u)}
-               for u in tunnel_units()]
+               for u in units]
+    if len(tunnels) == 1 and tunnels[0]["connections"] is None:
+        # No journal access (the app's user isn't in systemd-journal). With a
+        # single tunnel, cloudflared's own metrics server says the same thing,
+        # live: it listens on the first free port from 20241.
+        tunnels[0]["connections"] = ready_connections()
     return jsonify({
         "node": LOCAL_NODE, "hostname": os.uname().nodename, "uptime_s": up,
         "nginx": _unit_active("nginx"),

@@ -566,6 +566,7 @@ function rowHTML(k) {
     if (s.service_name && r.unit_active === false && !paused) bits.unshift(`<span class="warn">App stopped</span>`);
     const back = paused && s.pause_page && s.pause_page.until ? fmtBackAt(s.pause_page.until) : "";
     if (back) bits.unshift(`<span>Resumes <b>${esc(back)}</b></span>`);
+    if (paused && s.idle_slept) bits.unshift(`<span>Asleep, wakes when opened</span>`);
     const hp = healthProblem(k); if (hp) bits.unshift(`<span class="warn">${esc(hp)}</span>`);
     const exts = Object.keys(s.extensions || {});
     if (exts.length) bits.push(`<span>${exts.map(p => "/" + esc(p)).join(" ")}</span>`);
@@ -1064,6 +1065,19 @@ function renderSite(first) {
         <div style="display:flex;justify-content:flex-end"><button class="btn primary" type="submit" data-busy="Saving">Save</button></div>
       </form>
 
+      ${redirect ? "" : `
+      <div class="fset">
+        <h3 class="fset-title"><label for="s-idle">Sleep when idle</label></h3>
+        <p class="help" id="s-idle-help">Stop the app after a stretch without visitors to save memory. The next person to open the site sees a short "waking up" page, and the site is back in a few seconds. Bots and uptime checks don't count as visits, and they don't wake it.</p>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <select class="input" id="s-idle" aria-describedby="s-idle-help s-idle-note" style="width:auto" ${s.service_name ? "" : "disabled"}>
+            <option value="0">Off</option>
+            ${[1, 3, 7, 14, 30].map(d => `<option value="${d}">After ${d} day${d > 1 ? "s" : ""} without visits</option>`).join("")}
+          </select>
+          <span class="help" id="s-idle-note" style="margin:0"></span>
+        </div>
+      </div>`}
+
       ${exts ? `
       <div class="fset">
         <h3 class="fset-title">Path extensions</h3>
@@ -1118,11 +1132,20 @@ function renderSite(first) {
     // Initial values
     if ($("#s-project")) $("#s-project").value = s.project || "";
     if ($("#s-unit")) $("#s-unit").value = s.service_name || "";
+    if ($("#s-idle")) $("#s-idle").value = String(s.idle_sleep_days || 0);
     if ($("#s-rt")) { $("#s-rt").value = s.redirect_to || ""; $("#s-rk").checked = !!s.preserve_path; }
     if ($("#mv-name")) { $("#mv-name").value = labelOf(k); $("#mv-domain").value = domainOf(k); setMove("rename"); }
   }
 
   // Live parts
+  const idleNote = $("#s-idle-note");
+  if (idleNote) {
+    const when = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    idleNote.textContent = !s.service_name ? "Set a systemd service first: without one there's nothing to stop."
+      : paused && s.idle_slept ? "Asleep now. It wakes when someone opens it."
+      : s.idle_sleep_days && s.last_visit ? `Last visit ${when(s.last_visit)}`
+      : "";
+  }
   const pb = $("#s-pause");
   if (pb && !pb.disabled) pb.innerHTML = paused ? `${icon("play")}Resume` : `${icon("pause")}Pause`;
   $$("#s-body [data-sact=update], #s-body [data-sact=restart]").forEach(b => { if (!b.querySelector(".spin")) b.disabled = busyNow || (b.dataset.sact === "restart" && paused); });
@@ -1218,6 +1241,16 @@ function wireSite(k) {
     const res = await busy(e.submitter, () => api("api/edit", payload));
     report(res, "Settings saved.");
     if (res.ok) { await pollStatus(); renderSite(true); }
+  };
+
+  if ($("#s-idle")) $("#s-idle").onchange = async e => {
+    const sel = e.target, before = String(svcOf(k).idle_sleep_days || 0);
+    sel.disabled = true;
+    const res = await api("api/idle", { subdomain: k, days: Number(sel.value) });
+    sel.disabled = false;
+    report(res);
+    if (!res.ok) sel.value = before;
+    await pollStatus(); renderSite();
   };
 
   if ($("#s-redir")) $("#s-redir").onsubmit = async e => {

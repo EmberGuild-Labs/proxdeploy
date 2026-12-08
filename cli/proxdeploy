@@ -28,6 +28,8 @@ Usage:
   proxdeploy pages                               list the pages a paused site can show
   proxdeploy pages preview <page> [options]      open a page in your browser without pausing
   proxdeploy resume  <site>                      bring a paused site back
+  proxdeploy idle    <site> <days|off>           sleep after 1, 3, 7, 14 or 30 days without visits;
+                                                 the next visitor wakes it (off by default)
   proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on ('-' clears it)
   proxdeploy delete  <site>                      remove site, nginx config, DNS record
   proxdeploy logs    <site>                      show last 200 log lines
@@ -530,6 +532,19 @@ def cmd_pause(args, cfg):
         sys.exit(1)
 
 
+def cmd_idle(args, cfg):
+    if len(args) != 2 or args[1] not in ("off", "0", "1", "3", "7", "14", "30"):
+        print("Usage: proxdeploy idle <site> <1|3|7|14|30|off>")
+        sys.exit(1)
+    days = 0 if args[1] == "off" else int(args[1])
+    result = ssh_api(cfg, "POST", "/api/idle", {"subdomain": args[0], "days": days})
+    if result.get("ok"):
+        print(result.get("message"))
+    else:
+        print(f"Error: {result.get('error')}")
+        sys.exit(1)
+
+
 def cmd_pages(args, cfg):
     if args and args[0] == "preview":
         pos, opts = parse_page_flags(args[1:])
@@ -582,6 +597,7 @@ COMMANDS = {
     "logs":    cmd_logs,
     "pause":   cmd_pause,
     "pages":   cmd_pages,
+    "idle":    cmd_idle,
     "resume":  _simple("/api/resume", "resume"),
     "service": cmd_service,
 }

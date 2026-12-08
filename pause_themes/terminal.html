@@ -80,6 +80,9 @@ time { font-variant-numeric: tabular-nums; }
     {% set n.i = n.i + 1 %}
     <p class="ln{% if not eta %} gap{% endif %}" style="--i:{{ n.i }}">back in <span class="cd">{% if left.d %}<span data-cd="d">{{ left.d }}</span>d {% endif %}<span data-cd="h">{{ left.h }}</span>:<span data-cd="m">{{ left.m }}</span>:<span data-cd="s">{{ left.s }}</span></span></p>
     <p class="ln soon dim" id="soon" aria-live="polite" style="--i:{{ n.i }}"></p>
+{% elif wake %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln soon dim gap" id="soon" aria-live="polite" style="--i:{{ n.i }}">{{ soon_text }}</p>
 {% endif %}
 {% if forward %}
     {% set n.i = n.i + 1 %}

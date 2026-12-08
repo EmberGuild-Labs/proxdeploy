@@ -36,7 +36,7 @@ body { margin: 0; -webkit-font-smoothing: antialiased; }
 </head>
 <body class="page-{{ page_id }}">
 {% block body %}{% endblock %}
-{% if live and (until or forward) %}
+{% if live and (until or forward or wake) %}
 <script>
 (function () {
 {% if until %}
@@ -75,6 +75,25 @@ body { margin: 0; -webkit-font-smoothing: antialiased; }
     if (tries++ < 20) setTimeout(function () { location.reload(); }, 15000 + Math.random() * 15000);
   }
   timer = setInterval(tick, parts.length ? 1000 : 30000); tick();
+{% endif %}
+{% if wake %}
+  // The site fell asleep when idle. Ask ProxDeploy to start it (a simple
+  // cross-origin POST: no reply is needed), then reload once it answers.
+  var w = document.getElementById("soon"), polls = 0;
+  if (w) w.textContent = "Waking it up. This takes a few seconds.";
+  try {
+    fetch({{ wake_url | tojson }}, {method: "POST", mode: "no-cors", keepalive: true,
+      headers: {"Content-Type": "text/plain"}, body: {{ fqdn | tojson }}});
+  } catch (e) {}
+  (function poll() {
+    setTimeout(function () {
+      fetch(location.href, {cache: "no-store"}).then(function (r) {
+        if (r.status < 500) { location.reload(); return; }
+        if (++polls < 40) poll();
+        else if (w) w.textContent = "It's taking longer than usual. Try again in a minute.";
+      }).catch(function () { if (++polls < 40) poll(); });
+    }, 3000);
+  })();
 {% endif %}
 {% if forward %}
   var f = document.getElementById("fwd"), n = {{ forward }};

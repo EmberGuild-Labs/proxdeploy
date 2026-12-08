@@ -86,6 +86,17 @@ PAGES = {
         "needs_link": True,
         "forward": 10,
     },
+    # Not offered in the library: shown automatically when a site falls asleep
+    # after no visits (see app.py idle sleep), with the wake script.
+    "waking": {
+        "name": "Asleep (wakes on visit)",
+        "about": "Shown when a site falls asleep after no visits. Opening it wakes it.",
+        "status": 503,
+        "accent": "#6366F1",
+        "title": "This site is asleep",
+        "message": "Nobody had visited for a while, so it went to sleep to save power.",
+        "hidden": True,
+    },
     "not-found": {
         "name": "Not found (404)",
         "about": "Act as if nothing is here.",
@@ -143,12 +154,13 @@ def catalog():
         {"id": pid, "name": p["name"], "about": p["about"], "status": p["status"],
          "title": p["title"], "message": p["message"], "link_text": p.get("link_text", ""),
          "needs_link": bool(p.get("needs_link"))}
-        for pid, p in PAGES.items()
+        for pid, p in PAGES.items() if not p.get("hidden")
     ]
 
 
-def clean_options(data):
-    """Validate the page options in a request body.
+def clean_options(data, allow_hidden=False):
+    """Validate the page options in a request body. allow_hidden: accept the
+    pages ProxDeploy uses itself (the idle-sleep page), never from a request.
 
     Returns (options, error). Only keys that were given (and non-empty) are
     kept, so stored options stay minimal and defaults can still change later.
@@ -156,8 +168,8 @@ def clean_options(data):
     data = data or {}
     opts = {}
     page = (data.get("page") or DEFAULT_PAGE).strip().lower()
-    if page not in PAGES:
-        return None, f"Unknown page '{page}'. Choose one of: {', '.join(PAGES)}."
+    if page not in PAGES or (PAGES[page].get("hidden") and not allow_hidden):
+        return None, f"Unknown page '{page}'. Choose one of: {', '.join(p for p in PAGES if not PAGES[p].get('hidden'))}."
     opts["page"] = page
     theme = (data.get("theme") or DEFAULT_THEME)
     theme = theme.strip().lower() if isinstance(theme, str) else ""
@@ -243,11 +255,13 @@ def has_page_options(data):
     return any((data or {}).get(k) not in (None, "") for k in OPTION_KEYS)
 
 
-def render(opts, fqdn, preview=False):
+def render(opts, fqdn, preview=False, wake_url=None):
     """Render a page from cleaned options. Returns (status, html).
 
     preview=True is for the dashboard's live preview, which re-renders on
-    every keystroke: no entrance fade, no reloading and no forwarding."""
+    every keystroke: no entrance fade, no reloading and no forwarding.
+    wake_url: for a site asleep after no visits, where the page asks
+    ProxDeploy to start it again."""
     opts = opts or {}
     page = PAGES.get(opts.get("page"), PAGES[DEFAULT_PAGE])
     message = opts.get("message") or page["message"]
@@ -276,6 +290,10 @@ def render(opts, fqdn, preview=False):
         "forward": page.get("forward") if opts.get("link_url") else None,
         "animate": not preview,
         "live": not preview,
+        "wake": bool(wake_url),
+        "wake_url": wake_url,
+        "soon_text": ("It wakes up when you open it in a browser with JavaScript on."
+                      if wake_url else ""),
     }
     return page["status"], _ENV.get_template(f"{theme}.html").render(**ctx)
 
