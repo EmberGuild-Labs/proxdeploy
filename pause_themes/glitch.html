@@ -1,0 +1,104 @@
+{#- Glitch: big status code with an RGB split that settles. Dark only. -#}
+{% extends "base.html" %}
+{% block scheme %}dark{% endblock %}
+{% block css %}
+:root {
+  --bg: #07070A; --fg: #F2F2F5; --mute: #A0A0AB; --line: #2C2C36;
+  --acc: color-mix(in srgb, var(--accent) 65%, #FFFFFF);
+}
+body {
+  display: grid; place-items: center; padding: 48px 24px;
+  background: var(--bg); color: var(--fg);
+  font: 400 18px/28px var(--sans);
+  position: relative; overflow-x: hidden;
+}
+body::after {
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 2;
+  background: repeating-linear-gradient(to bottom, rgba(255,255,255,0.035) 0, rgba(255,255,255,0.035) 2px, transparent 2px, transparent 4px);
+  animation: flicker 8s steps(1) infinite;
+}
+main { position: relative; z-index: 1; width: 100%; max-width: 680px; }
+.host {
+  margin: 0 0 24px; font: 400 14px/20px var(--mono); color: var(--mute);
+  overflow-wrap: anywhere; border-left: 2px solid var(--acc); padding-left: 12px;
+}
+.code {
+  position: relative; margin: 0 0 24px; font: 700 96px/96px var(--mono);
+  letter-spacing: -0.04em; color: var(--fg); max-width: 100%;
+}
+.code::before, .code::after {
+  content: attr(data-t); position: absolute; left: 0; top: 0; opacity: 0;
+  animation-duration: 1200ms; animation-timing-function: var(--ease); animation-fill-mode: both;
+}
+.code::before { color: #FF2D55; animation-name: split-a; }
+.code::after { color: #00E5FF; animation-name: split-b; }
+h1 {
+  margin: 0 0 16px; font: 700 30px/36px var(--sans); letter-spacing: -0.02em;
+  text-wrap: balance; overflow-wrap: anywhere;
+}
+.msg { margin: 0; color: var(--mute); text-wrap: pretty; max-width: 36em; overflow-wrap: anywhere; }
+.msg + .msg { margin-top: 16px; }
+.eta {
+  display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin: 24px 0 0;
+  padding: 4px 12px; border: 1px solid var(--acc); border-radius: 0;
+  font: 400 14px/20px var(--mono);
+}
+.eta span { color: var(--acc); }
+.eta time { font-variant-numeric: tabular-nums; }
+.soon { margin: 8px 0 0; font: 400 14px/20px var(--mono); color: var(--mute); font-variant-numeric: tabular-nums; }
+.soon:empty { display: none; }
+.actions { margin: 32px 0 0; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 16px; border: 1px solid var(--acc); border-radius: 0;
+  background: transparent; color: var(--acc); text-decoration: none;
+  font: 700 16px/24px var(--mono);
+  transition: background-color 300ms var(--ease), color 300ms var(--ease);
+}
+.btn:hover { background: var(--acc); color: var(--bg); }
+.btn:focus-visible { outline: 2px solid var(--fg); outline-offset: 4px; }
+.btn svg { width: 16px; height: 16px; }
+@media (min-width: 640px) {
+  .code { font-size: 128px; line-height: 128px; }
+  h1 { font-size: 48px; line-height: 48px; }
+}
+@keyframes split-a {
+  0% { opacity: 1; transform: translate(-8px, 2px); clip-path: inset(10% 0 60% 0); }
+  20% { clip-path: inset(50% 0 20% 0); transform: translate(8px, -2px); }
+  40% { clip-path: inset(0 0 80% 0); transform: translate(-4px, 0); }
+  60% { clip-path: inset(70% 0 5% 0); transform: translate(4px, 2px); }
+  80% { clip-path: inset(30% 0 40% 0); transform: translate(-2px, 0); opacity: 1; }
+  100% { opacity: 0; transform: none; clip-path: inset(0 0 100% 0); }
+}
+@keyframes split-b {
+  0% { opacity: 1; transform: translate(8px, -2px); clip-path: inset(60% 0 10% 0); }
+  20% { clip-path: inset(15% 0 55% 0); transform: translate(-8px, 2px); }
+  40% { clip-path: inset(75% 0 0 0); transform: translate(4px, 0); }
+  60% { clip-path: inset(5% 0 70% 0); transform: translate(-4px, -2px); }
+  80% { clip-path: inset(40% 0 30% 0); transform: translate(2px, 0); opacity: 1; }
+  100% { opacity: 0; transform: none; clip-path: inset(0 0 100% 0); }
+}
+@keyframes flicker { 0%, 96%, 100% { opacity: 1; } 97% { opacity: 0.6; } 98% { opacity: 1; } 99% { opacity: 0.75; } }
+{% endblock %}
+{% block body %}
+<main>
+  <p class="host">{{ fqdn }}</p>
+  <p class="code" data-t="{{ numeral or status }}" aria-hidden="true">{{ numeral or status }}</p>
+  <h1>{{ title }}</h1>
+{% for p in paragraphs %}
+  <p class="msg">{{ p }}</p>
+{% endfor %}
+{% if eta %}
+  <p class="eta"><span>Expected back</span>{% if until %}<time id="until" datetime="{{ until }}">{{ eta }}</time>{% else %}{{ eta }}{% endif %}</p>
+{% endif %}
+{% if until %}
+  <p class="soon" id="soon" aria-live="polite"></p>
+{% endif %}
+{% if forward %}
+  <p class="soon" id="fwd" aria-live="polite">Taking you there in {{ forward }} seconds.</p>
+{% endif %}
+{% if link_url %}
+  <p class="actions"><a class="btn" href="{{ link_url }}" rel="noopener">{{ link_text }}{{ arrow }}</a></p>
+{% endif %}
+</main>
+{% endblock %}

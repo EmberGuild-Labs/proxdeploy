@@ -203,6 +203,11 @@
             <p class="help" id="p-about"></p>
           </div>
           <div class="field">
+            <label for="p-theme">Look</label>
+            <select class="input" id="p-theme"></select>
+            <p class="help" id="p-theme-about"></p>
+          </div>
+          <div class="field">
             <label for="p-title">Headline</label>
             <input class="input" id="p-title" maxlength="90" autocomplete="off">
           </div>
@@ -700,7 +705,7 @@ function fmtBackAt(iso) {
     ? d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
     : d.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 }
-let PAGES = null, pauseKey = null, previewTimer = null, previewSeq = 0;
+let PAGES = null, THEMES = [], pauseKey = null, previewTimer = null, previewSeq = 0;
 const P_FIELDS = { title: "#p-title", message: "#p-message", eta: "#p-eta", link_url: "#p-link", link_text: "#p-link-text" };
 const pageInfo = id => (PAGES || []).find(p => p.id === id) || (PAGES || [])[0];
 
@@ -709,6 +714,8 @@ async function openPause(k) {
     const r = await api("api/pause/pages");
     if (!r.ok) return toast(r.error || "Couldn't load the page library.", "err");
     PAGES = r.pages;
+    THEMES = r.themes || [{ id: "classic", name: "Classic", about: "" }];
+    $("#p-theme").innerHTML = THEMES.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
     $("#p-page").innerHTML = PAGES.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
   }
   pauseKey = k;
@@ -725,6 +732,7 @@ async function openPause(k) {
     ? noticeHTML("warn", "This app has no systemd service set, so pausing only swaps in the page. The process keeps running and using memory. Set its service in Settings to stop it too.")
     : "";
   $("#p-page").value = pageInfo(saved.page)?.id || PAGES[0].id;
+  $("#p-theme").value = THEMES.some(t => t.id === saved.theme) ? saved.theme : THEMES[0].id;
   for (const [key, sel] of Object.entries(P_FIELDS)) $(sel).value = saved[key] || "";
   const until = saved.until ? new Date(saved.until) : null;
   $("#p-until").value = until && until > new Date() ? toLocalInput(until) : "";
@@ -735,7 +743,7 @@ async function openPause(k) {
 }
 
 function pauseBody() {
-  const body = { subdomain: pauseKey, page: $("#p-page").value };
+  const body = { subdomain: pauseKey, page: $("#p-page").value, theme: $("#p-theme").value };
   for (const [key, sel] of Object.entries(P_FIELDS)) {
     const v = $(sel).value.trim();
     if (v && !(key === "link_text" && !$("#p-link").value.trim())) body[key] = v;
@@ -749,6 +757,7 @@ function syncPauseDefaults() {
   const p = pageInfo($("#p-page").value);
   $("#p-about").textContent = `${p.about} Visitors get HTTP ${p.status}.`;
   $("#p-link").required = !!p.needs_link;
+  $("#p-theme-about").textContent = (THEMES.find(t => t.id === $("#p-theme").value) || {}).about || "";
   $("#p-title").placeholder = p.title;
   $("#p-message").placeholder = p.message;
   $("#p-link-text").placeholder = p.link_text || "Continue";
@@ -771,8 +780,9 @@ function schedulePreview() {
 }
 
 $("#p-page").addEventListener("change", syncPauseDefaults);
+$("#p-theme").addEventListener("change", syncPauseDefaults);
 $("#pause-form").addEventListener("input", e => {
-  if (e.target.id === "p-page") return;
+  if (e.target.id === "p-page" || e.target.id === "p-theme") return;
   if (e.target.id === "p-link") $("#p-link-text-field").hidden = !e.target.value.trim();
   schedulePreview();
 });

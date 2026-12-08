@@ -1474,7 +1474,8 @@ def pause():
 @login_required
 def pause_pages():
     """The page library, with each page's defaults."""
-    return jsonify({"ok": True, "pages": pausepages.catalog(), "limits": pausepages.LIMITS})
+    return jsonify({"ok": True, "pages": pausepages.catalog(), "themes": pausepages.themes(),
+                    "limits": pausepages.LIMITS})
 
 @app.route("/api/pause/preview", methods=["POST"])
 @login_required

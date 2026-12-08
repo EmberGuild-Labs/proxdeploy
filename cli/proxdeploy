@@ -37,12 +37,15 @@ Usage:
 Choosing the paused page:
   --page <id>          paused (default), maintenance, coming-soon, updating, sleeping,
                        private, moved, not-found, gone   (proxdeploy pages lists them)
+  --theme <id>         the look: classic (default), terminal, night-sky, standby,
+                       countdown, blueprint, glitch
   --title "<text>"     headline              --message "<text>"   body (blank line = new paragraph)
   --eta "<text>"       "Expected back" note  --link <url> [--link-text "<text>"]   one button
   --until <when>       resume by itself then, with a countdown on the page:
                        45m, 2h, 18:00, "tomorrow 9:00", "2026-12-24 18:00" (your time zone); none clears
 
   proxdeploy pause blog --page maintenance --until 2h
+  proxdeploy pause blog --page sleeping --theme night-sky --until "2027-01-05 09:00"
   proxdeploy pause shop --page moved --link https://newshop.example.org
   proxdeploy pause blog --until none        (on a paused site: change only what you pass)
   Running pause again on a paused site changes its page; resume brings the site back.
@@ -454,7 +457,7 @@ def cmd_service(args, cfg):
         sys.exit(1)
 
 
-PAGE_FLAGS = {"--page": "page", "--title": "title", "--message": "message",
+PAGE_FLAGS = {"--page": "page", "--theme": "theme", "--title": "title", "--message": "message",
               "--eta": "eta", "--link": "link_url", "--link-text": "link_text",
               "--until": "until"}
 
@@ -517,7 +520,7 @@ def cmd_pause(args, cfg):
     pos, opts = parse_page_flags(args)
     if not pos:
         print("Usage: proxdeploy pause <site> [--page id] [--title ...] [--message ...] "
-              "[--eta ...] [--link url] [--link-text ...] [--until 2h|18:00|none]")
+              "[--eta ...] [--link url] [--link-text ...] [--until 2h|18:00|none] [--theme id]")
         sys.exit(1)
     result = ssh_api(cfg, "POST", "/api/pause", {"subdomain": pos[0], **opts})
     if result.get("ok"):
@@ -542,7 +545,7 @@ def cmd_pages(args, cfg):
             print(f"Error: {result.get('error')}")
             sys.exit(1)
         import tempfile
-        path = os.path.join(tempfile.gettempdir(), f"proxdeploy-preview-{opts.get('page', 'paused')}.html")
+        path = os.path.join(tempfile.gettempdir(), f"proxdeploy-preview-{opts.get('page', 'paused')}-{opts.get('theme', 'classic')}.html")
         with open(path, "w") as f:
             f.write(result["html"])
         print(f"HTTP {result['status']} page written to {path}")
@@ -558,7 +561,12 @@ def cmd_pages(args, cfg):
         print(f"  {p['id']:<12} HTTP {p['status']}  {p['name']}")
         print(f"  {'':<12}           {p['about']}")
         print(f"  {'':<12}           \"{p['title']}\" — {p['message']}\n")
-    print("Preview one: proxdeploy pages preview <id> [site] [--title ...] [--message ...]")
+    if result.get("themes"):
+        print("Looks (proxdeploy pause <site> --theme <id>), any page with any look:\n")
+        for t in result["themes"]:
+            print(f"  {t['id']:<12} {t['name']:<11} {t['about']}")
+        print()
+    print("Preview one: proxdeploy pages preview <id> [site] [--theme ...] [--title ...] [--message ...]")
 
 
 COMMANDS = {
