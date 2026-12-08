@@ -24,13 +24,37 @@ Usage:
                                                  deploy a dynamic (reverse-proxy) site
   proxdeploy update  <site>                      git pull + nginx reload
   proxdeploy restart <site>                      reload nginx (+ restart systemd service if set)
-  proxdeploy pause   <site>                      show the paused page (and stop its app service)
+  proxdeploy pause   <site> [page options]       show a paused page (and stop its app service)
+  proxdeploy pages                               list the pages a paused site can show
+  proxdeploy pages preview <page> [options]      open a page in your browser without pausing
   proxdeploy resume  <site>                      bring a paused site back
+  proxdeploy idle    <site> <days|off>           sleep after 1, 3, 7, 14 or 30 days without visits;
+                                                 the next visitor wakes it (off by default)
+  proxdeploy sleep   <site>                      sleep now; the next visitor wakes it
+  proxdeploy cache                               re-apply the Cloudflare cache rules for static sites
+  proxdeploy import                              list sites this Pi serves that ProxDeploy doesn't list
+  proxdeploy import <hostname>                   list one of them, keeping its nginx config as it is
   proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on ('-' clears it)
   proxdeploy delete  <site>                      remove site, nginx config, DNS record
   proxdeploy logs    <site>                      show last 200 log lines
   proxdeploy logs    <site> --errors             show errors/warnings only
   proxdeploy setup                               (re)configure SSH credentials and API key
+
+Choosing the paused page:
+  --page <id>          paused (default), maintenance, coming-soon, updating, sleeping,
+                       private, moved, not-found, gone   (proxdeploy pages lists them)
+  --theme <id>         the look: classic (default), terminal, night-sky, standby,
+                       countdown, blueprint, glitch
+  --title "<text>"     headline              --message "<text>"   body (blank line = new paragraph)
+  --eta "<text>"       "Expected back" note  --link <url> [--link-text "<text>"]   one button
+  --until <when>       resume by itself then, with a countdown on the page:
+                       45m, 2h, 18:00, "tomorrow 9:00", "2026-12-24 18:00" (your time zone); none clears
+
+  proxdeploy pause blog --page maintenance --until 2h
+  proxdeploy pause blog --page sleeping --theme night-sky --until "2027-01-05 09:00"
+  proxdeploy pause shop --page moved --link https://newshop.example.org
+  proxdeploy pause blog --until none        (on a paused site: change only what you pass)
+  Running pause again on a paused site changes its page; resume brings the site back.
 
 Deploying to a second domain:
   add --domain <example.com> to `deploy`, and use '@' as the subdomain to
@@ -144,6 +168,8 @@ def cmd_status(args, cfg):
     print(rule + "-" * 32)
     for name, svc in sorted(result.items()):
         status = svc.get("status", "unknown")
+        if status == "paused" and svc.get("idle_slept"):
+            status = "asleep"
         # The server resolves the hostname for us (older records have no
         # domain field, so never rebuild it from the key here).
         host = svc.get("fqdn") or (f"{name}.{default_domain}" if default_domain else name)
@@ -439,6 +465,156 @@ def cmd_service(args, cfg):
         sys.exit(1)
 
 
+PAGE_FLAGS = {"--page": "page", "--theme": "theme", "--title": "title", "--message": "message",
+              "--eta": "eta", "--link": "link_url", "--link-text": "link_text",
+              "--until": "until"}
+
+
+def parse_until(text):
+    """--until in your own time zone: 45m, 2h, 1d, 2h30m, 18:00 (the next one),
+    tomorrow 9:00, 2026-12-24 18:00, or a full ISO time. none/off clears it.
+    Returns an ISO string with the time zone, which the server checks."""
+    import re
+    from datetime import datetime, timedelta
+    t = text.strip().lower()
+    if t in ("none", "off", "never", "clear"):
+        return ""
+    now = datetime.now().astimezone()
+    m = re.fullmatch(r"(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m(?:in)?)?", t)
+    if m and any(m.groups()):
+        d, h, mi = (int(x or 0) for x in m.groups())
+        return (now + timedelta(days=d, hours=h, minutes=mi)).replace(microsecond=0).isoformat()
+    m = re.fullmatch(r"(tomorrow\s+)?(\d{1,2}):(\d{2})", t)
+    if m:
+        when = now.replace(hour=int(m.group(2)), minute=int(m.group(3)), second=0, microsecond=0)
+        if m.group(1) or when <= now:
+            when += timedelta(days=1)
+        return when.isoformat()
+    try:
+        when = datetime.fromisoformat(text.strip().replace(" ", "T", 1) if " " in text.strip() else text.strip())
+    except ValueError:
+        print(f"Can't read --until {text!r}. Try 45m, 2h, 18:00, 'tomorrow 9:00' or '2026-12-24 18:00'.")
+        sys.exit(1)
+    return (when if when.tzinfo else when.astimezone()).isoformat()
+
+
+def parse_page_flags(args):
+    """Split `<positional...> --flag value ...` into (positionals, page options)."""
+    pos, opts, i = [], {}, 0
+    while i < len(args):
+        a = args[i]
+        flag, _, inline = a.partition("=")
+        if flag in PAGE_FLAGS:
+            if inline:
+                opts[PAGE_FLAGS[flag]] = inline
+            elif i + 1 < len(args):
+                opts[PAGE_FLAGS[flag]] = args[i + 1]
+                i += 1
+            else:
+                print(f"{flag} needs a value.")
+                sys.exit(1)
+            if flag == "--until":
+                opts["until"] = parse_until(opts["until"])
+        elif a.startswith("--"):
+            print(f"Unknown option {a}. Page options: {', '.join(PAGE_FLAGS)}")
+            sys.exit(1)
+        else:
+            pos.append(a)
+        i += 1
+    return pos, opts
+
+
+def cmd_pause(args, cfg):
+    pos, opts = parse_page_flags(args)
+    if not pos:
+        print("Usage: proxdeploy pause <site> [--page id] [--title ...] [--message ...] "
+              "[--eta ...] [--link url] [--link-text ...] [--until 2h|18:00|none] [--theme id]")
+        sys.exit(1)
+    result = ssh_api(cfg, "POST", "/api/pause", {"subdomain": pos[0], **opts})
+    if result.get("ok"):
+        print(result.get("message"))
+    else:
+        print(f"Error: {result.get('error')}")
+        sys.exit(1)
+
+
+def cmd_idle(args, cfg):
+    if len(args) != 2 or args[1] not in ("off", "0", "1", "3", "7", "14", "30"):
+        print("Usage: proxdeploy idle <site> <1|3|7|14|30|off>")
+        sys.exit(1)
+    days = 0 if args[1] == "off" else int(args[1])
+    result = ssh_api(cfg, "POST", "/api/idle", {"subdomain": args[0], "days": days})
+    if result.get("ok"):
+        print(result.get("message"))
+    else:
+        print(f"Error: {result.get('error')}")
+        sys.exit(1)
+
+
+def cmd_cache(args, cfg):
+    result = ssh_api(cfg, "POST", "/api/cache/sync", {})
+    print(result.get("message") if result.get("ok") else f"Error: {result.get('error')}")
+    if not result.get("ok"):
+        sys.exit(1)
+
+
+def cmd_import(args, cfg):
+    if args:
+        result = ssh_api(cfg, "POST", "/api/import", {"fqdn": args[0]})
+        print(result.get("message") if result.get("ok") else f"Error: {result.get('error')}")
+        if not result.get("ok"):
+            sys.exit(1)
+        return
+    result = ssh_api(cfg, "GET", "/api/import/candidates")
+    sites = result.get("sites") or []
+    if not sites:
+        print("Every site this Pi serves is listed.")
+        return
+    print("Sites this Pi serves that ProxDeploy doesn't list (proxdeploy import <hostname>):\n")
+    for c in sites:
+        what = f"app on port {c['proxy_port']}" if c.get("proxy_port") else (c.get("root") or "custom config")
+        print(f"  {c['fqdn']:<32} {what:<34} nginx file {c['file']}")
+
+
+def cmd_pages(args, cfg):
+    if args and args[0] == "preview":
+        pos, opts = parse_page_flags(args[1:])
+        site = None
+        if pos:
+            opts.setdefault("page", pos[0])
+            site = pos[1] if len(pos) > 1 else None
+        payload = dict(opts)
+        if site:
+            payload["subdomain"] = site
+        result = ssh_api(cfg, "POST", "/api/pause/preview", payload)
+        if not result.get("ok"):
+            print(f"Error: {result.get('error')}")
+            sys.exit(1)
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), f"proxdeploy-preview-{opts.get('page', 'paused')}-{opts.get('theme', 'classic')}.html")
+        with open(path, "w") as f:
+            f.write(result["html"])
+        print(f"HTTP {result['status']} page written to {path}")
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.run([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    result = ssh_api(cfg, "GET", "/api/pause/pages")
+    if not result.get("ok"):
+        print(f"Error: {result.get('error', 'could not load the page list')}")
+        sys.exit(1)
+    print("Pages a paused site can show (proxdeploy pause <site> --page <id>):\n")
+    for p in result["pages"]:
+        print(f"  {p['id']:<12} HTTP {p['status']}  {p['name']}")
+        print(f"  {'':<12}           {p['about']}")
+        print(f"  {'':<12}           \"{p['title']}\" — {p['message']}\n")
+    if result.get("themes"):
+        print("Looks (proxdeploy pause <site> --theme <id>), any page with any look:\n")
+        for t in result["themes"]:
+            print(f"  {t['id']:<12} {t['name']:<11} {t['about']}")
+        print()
+    print("Preview one: proxdeploy pages preview <id> [site] [--theme ...] [--title ...] [--message ...]")
+
+
 COMMANDS = {
     "status":  cmd_status,
     "domains": cmd_domains,
@@ -450,7 +626,12 @@ COMMANDS = {
     "restart": cmd_restart,
     "delete":  cmd_delete,
     "logs":    cmd_logs,
-    "pause":   _simple("/api/pause", "pause"),
+    "pause":   cmd_pause,
+    "pages":   cmd_pages,
+    "idle":    cmd_idle,
+    "sleep":   _simple("/api/sleep", "sleep"),
+    "cache":   cmd_cache,
+    "import":  cmd_import,
     "resume":  _simple("/api/resume", "resume"),
     "service": cmd_service,
 }

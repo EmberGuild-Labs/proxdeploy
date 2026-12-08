@@ -489,6 +489,22 @@ ENV
   ok "Wrote .env (mode 600) with freshly generated keys"
 fi
 
+# --- 5b-bis. paused pages folder ---
+step "Paused pages folder"
+# Paused sites' pages are files that nginx (www-data) reads and the app writes.
+sudo install -d -o "$RUN_USER" -g "$RUN_USER" -m 755 /var/www/_proxdeploy-paused
+ok "/var/www/_proxdeploy-paused"
+
+# Visit logs for "Sleep when idle" (off for every site until turned on)
+sudo install -m 644 -o root -g root "$APP_DIR/nginx/proxdeploy-visits.conf" /etc/nginx/conf.d/proxdeploy-visits.conf
+if sudo nginx -t >/dev/null 2>&1; then
+  sudo systemctl reload nginx
+  ok "/etc/nginx/conf.d/proxdeploy-visits.conf"
+else
+  sudo rm -f /etc/nginx/conf.d/proxdeploy-visits.conf
+  warn "nginx rejected proxdeploy-visits.conf, so Sleep when idle stays unavailable."
+fi
+
 # --- 5c. sudoers ---
 step "Sudoers rule"
 info "ProxDeploy needs passwordless sudo for a few specific commands."

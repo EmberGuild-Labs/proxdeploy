@@ -7,11 +7,17 @@ import threading
 import time
 import requests
 import bcrypt
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from functools import wraps
 from werkzeug.middleware.proxy_fix import ProxyFix
+
+import ratelimit
+import monitor
+import pausepages
+import cfcache
 
 app = Flask(__name__)
 # Prefix-aware: when nginx mounts the dashboard under a path such as /deploy/
@@ -29,6 +35,9 @@ LOG_DIR      = "logs"
 WWW_ROOT     = "/var/www"
 NGINX_SITES  = "/etc/nginx/sites-available"
 NGINX_ENABLED = "/etc/nginx/sites-enabled"
+# Where paused sites' pages live. nginx (www-data) must be able to read it and
+# this app must be able to write it: setup.sh creates it owned by the app user.
+PAUSE_DIR    = os.environ.get("PAUSE_PAGES_DIR", "/var/www/_proxdeploy-paused")
 
 # ProxDeploy's own directory — .env lives beside app.py and is rewritten in
 # place when a domain is added, so the path has to be absolute (systemd sets
@@ -252,7 +261,10 @@ def save_config(cfg):
     # Atomic write: never leave a half-written config.json if we crash mid-save
     with config_lock:
         tmp = CONFIG_FILE + ".tmp"
-        with open(tmp, "w") as f:
+        # Owner-only: config.json holds the dashboard's bcrypt password hash.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)   # O_CREAT's mode is ignored if tmp already existed
+        with os.fdopen(fd, "w") as f:
             json.dump(cfg, f, indent=2)
         os.replace(tmp, CONFIG_FILE)
 
@@ -367,6 +379,8 @@ def node_api(node, method, path, payload=None, timeout=30):
         return False, f"Node '{node}' returned a non-JSON response (HTTP {r.status_code})."
     if isinstance(data, dict) and data.get("ok") is False:
         return False, data.get("error", "Unknown error from node.")
+    if method == "POST" and path in CONTENT_CHANGING and isinstance(payload, dict):
+        purge_site_cache(payload.get("key") or "")
     return True, data
 
 def mirror_log(name, line):
@@ -696,10 +710,26 @@ def _ext_location_blocks(extensions):
         alias {ext["web_root"]}/;
         index index.html index.htm;
         try_files $uri $uri/ =404;
+        add_header Cache-Control "{cfcache.CACHE_CONTROL}";
     }}""")
     return "".join(parts)
 
-def write_nginx_config(key, fqdn, web_root, port=None, extensions=None):
+# Visit logs for idle sleep. The map and log format live in this file (setup.sh
+# installs it); a vhost must not name them without it, or nginx -t fails.
+VISITS_CONF = "/etc/nginx/conf.d/proxdeploy-visits.conf"
+VISITS_DIR = "/var/log/nginx"
+
+def visit_log_path(key):
+    return os.path.join(VISITS_DIR, f"visits-{key}.log")
+
+def visit_log_lines(key, track):
+    if not track or not os.path.exists(VISITS_CONF):
+        return ""
+    # A server-level access_log replaces the inherited one, so name both.
+    return (f"\n    access_log /var/log/nginx/access.log;"
+            f"\n    access_log {visit_log_path(key)} pd_visit if=$pd_visit;\n")
+
+def write_nginx_config(key, fqdn, web_root, port=None, extensions=None, track_visits=False):
     """
     Static sites: serve from web_root.
     Dynamic sites (port set): reverse-proxy to localhost:port.
@@ -710,11 +740,12 @@ def write_nginx_config(key, fqdn, web_root, port=None, extensions=None):
     for any site that isn't on the default domain.
     """
     ext_blocks = _ext_location_blocks(extensions)
+    visits = visit_log_lines(key, track_visits)
     if port:
         block = f"""server {{
     listen 80;
     server_name {fqdn};
-{ext_blocks}
+{visits}{ext_blocks}
 
     location / {{
         proxy_pass http://127.0.0.1:{port};
@@ -728,7 +759,7 @@ def write_nginx_config(key, fqdn, web_root, port=None, extensions=None):
         block = f"""server {{
     listen 80;
     server_name {fqdn};
-
+{visits}
     root {web_root};
     index index.html index.htm;
 
@@ -745,6 +776,7 @@ def write_nginx_config(key, fqdn, web_root, port=None, extensions=None):
 
     location / {{
         try_files $uri $uri/ =404;
+        add_header Cache-Control "{cfcache.CACHE_CONTROL}";
     }}
 
     # Allow file downloads
@@ -793,7 +825,10 @@ def normalize_redirect_target(target):
     return True, target
 
 def write_site_config(key, svc):
-    """Regenerate a site's full nginx config from its stored metadata."""
+    """Regenerate a site's full nginx config from its stored metadata.
+    Imported sites get their own original config back instead."""
+    if svc.get("adopted"):
+        return restore_adopted(key, svc)
     fqdn = svc_fqdn(key, svc)
     if svc.get("redirect_to"):
         return write_redirect_config(key, fqdn, svc["redirect_to"], svc.get("preserve_path"))
@@ -803,42 +838,96 @@ def write_site_config(key, svc):
         svc.get("web_root", f"{WWW_ROOT}/{key}"),
         port=int(svc["port"]) if svc.get("port") else None,
         extensions=svc.get("extensions") or {},
+        track_visits=bool(svc.get("idle_sleep_days")),
     )
 
-PAUSED_HTML = (
-    "<!doctype html><html lang=en><head><meta charset=utf-8>"
-    "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
-    "<meta name=color-scheme content=\"light dark\"><title>Paused</title>"
-    "<style>:root{--bg:#f5f5f7;--fg:#1d1d1f;--mute:#6e6e73}"
-    "@media (prefers-color-scheme:dark){:root{--bg:#000;--fg:#f5f5f7;--mute:#98989d}}"
-    "body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);"
-    "font:17px/1.47 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;text-align:center;padding:24px}"
-    "i{display:block;width:12px;height:12px;border-radius:50%;background:#ff9f0a;margin:0 auto 20px;"
-    "box-shadow:0 0 0 6px rgba(255,159,10,.18)}"
-    "h1{font-size:32px;line-height:1.1;letter-spacing:-.02em;font-weight:700;margin:0 0 8px}"
-    "p{color:var(--mute);margin:0;max-width:28em}"
-    "</style></head><body><main><i></i><h1>This site is paused</h1>"
-    "<p>It has been switched off for now to save resources. Check back soon.</p></main></body></html>"
-)
+def pause_page_path(key):
+    return os.path.join(PAUSE_DIR, f"{key}.html")
 
-def write_paused_config(key, fqdn):
-    """Swap the site's nginx config for a lightweight 'paused' page."""
-    block = f"""server {{
-    listen 80;
+def paused_vhost(fqdn, status, page_path, direct_port=None, direct_any=False):
+    """nginx config for a paused site: every request gets `status` and the page.
+
+    The page is a file (not an inline `return` string), so nothing a user types
+    into the page can reach nginx's config syntax. direct_port: the site's tunnel
+    rule skips nginx and goes straight to the app on this port, so nginx also
+    answers there while the (stopped) app isn't using it."""
+    retry = "\n        add_header Retry-After 3600 always;" if status == 503 else ""
+    # direct_any: the port was nginx's own (an imported site's `listen 8083`).
+    # nginx can't bind 127.0.0.1:P next to its existing *:P socket on reload
+    # (the reload "succeeds" and keeps the old config), so reuse the same form.
+    addr = "" if direct_any else "127.0.0.1:"
+    direct = f"\n    listen {addr}{int(direct_port)};" if direct_port else ""
+    return f"""server {{
+    listen 80;{direct}
     server_name {fqdn};
 
-    location / {{
+    error_page {status} /__proxdeploy_paused.html;
+    location = /__proxdeploy_paused.html {{
+        internal;
+        alias {page_path};
         default_type text/html;
-        return 503 '{PAUSED_HTML}';
+        charset utf-8;
+        add_header Cache-Control "no-store" always;
+        add_header X-Robots-Tag "noindex" always;{retry}
+    }}
+
+    location / {{
+        return {status};
     }}
 }}
 """
+
+def direct_tunnel_port(fqdn):
+    """The local port a cloudflared ingress rule sends this exact hostname to,
+    when that rule skips nginx (anything but port 80). Reads every tunnel
+    config on this machine. None for sites that go through nginx."""
+    paths = {TUNNEL_CONFIG} | {str(p) for p in Path("/etc").glob("cloudflared*/config.yml")}
+    rule = re.compile(r'^\s*-\s*hostname:\s*["\']?([^"\'\s]+)["\']?\s*\n\s*service:\s*["\']?'
+                      r'https?://(?:localhost|127\.0\.0\.1)(?::(\d+))?', re.M)
+    for path in sorted(paths):
+        try:
+            text = Path(path).read_text()
+        except OSError:
+            continue
+        for host, port in rule.findall(text):
+            if host.lower() == fqdn.lower() and port and port != "80":
+                return int(port)
+    return None
+
+def render_pause_page(opts, fqdn, preview=False):
+    """pausepages.render, plus the wake address for a site asleep after no visits."""
+    wake = None
+    if (opts or {}).get("page") == IDLE_PAGE:
+        base = public_url()
+        wake = base + "api/public/wake" if base else None
+    return pausepages.render(opts, fqdn, preview=preview, wake_url=wake)
+
+def write_paused_config(key, fqdn, opts=None, direct_port=None, direct_any=False):
+    """Swap the site's nginx config for its paused page (see pausepages.py)."""
+    status, html = render_pause_page(opts, fqdn)
+    try:
+        os.makedirs(PAUSE_DIR, mode=0o755, exist_ok=True)
+        path = pause_page_path(key)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(html)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except PermissionError:
+        raise OSError(f"{PAUSE_DIR} is missing or not writable. Create it once with: "
+                      f"sudo install -d -o $USER -m 755 {PAUSE_DIR}")
     cfg_path = f"{NGINX_SITES}/{key}"
     with open(cfg_path, "w") as f:
-        f.write(block)
+        f.write(paused_vhost(fqdn, status, path, direct_port, direct_any))
     link = f"{NGINX_ENABLED}/{key}"
     if not os.path.lexists(link):
         os.symlink(cfg_path, link)
+
+def remove_pause_page(key):
+    try:
+        os.remove(pause_page_path(key))
+    except OSError:
+        pass
 
 def remove_nginx_config(subdomain):
     # lexists (not exists) so dangling symlinks in sites-enabled are removed
@@ -846,9 +935,12 @@ def remove_nginx_config(subdomain):
     for path in [f"{NGINX_ENABLED}/{subdomain}", f"{NGINX_SITES}/{subdomain}"]:
         if os.path.lexists(path):
             os.remove(path)
+    remove_pause_page(subdomain)
 
 def reload_nginx(name):
     ok, out = run_cmd("sudo nginx -t && sudo systemctl reload nginx", name=name)
+    if ok:
+        purge_site_cache(name)
     return ok, out
 
 def restart_cf_tunnel(name):
@@ -886,13 +978,23 @@ def cleanup_stale_statuses():
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        # API key auth: constant-time comparison prevents timing attacks
+        # API key auth: constant-time comparison prevents timing attacks.
+        # A wrong key counts toward the same brute-force limit as the login.
+        # The right key always works: it's high-entropy, so limiting it adds
+        # nothing and could only lock the owner out.
         incoming = request.headers.get("X-API-Key", "")
-        if API_KEY and incoming and secrets.compare_digest(incoming, API_KEY):
+        if incoming and API_KEY and secrets.compare_digest(incoming, API_KEY):
             return f(*args, **kwargs)
-        # Session auth (browser dashboard — unchanged)
+        # Session auth (browser dashboard)
         if session.get("logged_in"):
             return f(*args, **kwargs)
+        if incoming:
+            token, wait = ratelimit.acquire(request)   # counts this wrong key
+            if not token:
+                resp = jsonify({"ok": False, "error": f"Too many failed attempts. Try again in {ratelimit.fmt_wait(wait)}."})
+                resp.headers["Retry-After"] = str(wait)
+                return resp, 429
+            log("_security", f"Rejected API key from {ratelimit.client_ip(request)} on {request.path}", "WARN")
         # Return JSON for /api/* so callers get a parseable error
         if request.path.startswith("/api/"):
             return jsonify({"ok": False, "error": "Unauthorized"}), 401
@@ -904,6 +1006,10 @@ def login_required(f):
 @login_required
 def index():
     cfg = load_config()
+    root = request.url_root
+    if root.startswith("https://") and cfg.get("public_url") != root:
+        cfg["public_url"] = root
+        save_config(cfg)
     services = cfg.get("services", {})
     # Legacy records predate the domain/fqdn fields — fill them in for the
     # template so the UI never has to guess a hostname.
@@ -941,6 +1047,14 @@ def login():
     nxt = safe_next(request.values.get("next"))
 
     if request.method == "POST":
+        token, wait = ratelimit.acquire(request)
+        if not token:
+            error = f"Too many failed attempts. Try again in {ratelimit.fmt_wait(wait)}."
+            resp = app.make_response((render_template("login.html", error=error,
+                                      first_time=False, next=nxt), 429))
+            resp.headers["Retry-After"] = str(wait)
+            return resp
+
         pw = request.form.get("password", "").encode()
         stored = cfg.get("password_hash")
 
@@ -952,13 +1066,21 @@ def login():
                 hashed = bcrypt.hashpw(pw, bcrypt.gensalt()).decode()
                 cfg["password_hash"] = hashed
                 save_config(cfg)
+                ratelimit.success(token)
                 session["logged_in"] = True
                 return redirect(nxt or url_for("index"))
-        elif bcrypt.checkpw(pw, stored.encode()):
+        else:
+            with ratelimit.bcrypt_gate:   # at most 2 bcrypt checks at once
+                good = bcrypt.checkpw(pw, stored.encode())
+        if stored and good:
+            ratelimit.success(token)
             session["logged_in"] = True
             return redirect(nxt or url_for("index"))
-        else:
-            error = "Incorrect password."
+        elif stored:
+            left = ratelimit.tries_left(request)
+            log("_security", f"Failed login from {ratelimit.client_ip(request)} ({left} tries left)", "WARN")
+            error = ("Incorrect password." if left else
+                     f"Incorrect password. Too many failed attempts: try again in {ratelimit.fmt_wait(ratelimit.WINDOW)}.")
 
     first_time = not cfg.get("password_hash")
     return render_template("login.html", error=error, first_time=first_time, next=nxt)
@@ -1111,6 +1233,9 @@ def update():
     subdomain, svc, err = get_service_or_error(request.json)
     if err:
         return err
+    aerr = adopted_error(svc, 'update it from GitHub')
+    if aerr:
+        return aerr
     if svc.get("redirect_to"):
         return jsonify({"ok": False, "error": "Redirects have no repo to update — edit the redirect instead."})
 
@@ -1174,6 +1299,19 @@ def delete():
     record_id = svc.get("cf_record_id")
     unit      = svc.get("service_name") or ""
     node      = svc_node(svc)
+
+    if svc.get("adopted"):
+        # Imported: never delete files, DNS or the app. Undo a pause, then forget it.
+        if svc.get("status") == "paused":
+            ok, msg = resume_site(subdomain)
+            if not ok:
+                return jsonify({"ok": False, "error": f"Resume it first: {msg}"})
+        with config_lock:
+            cfg = load_config()
+            cfg.get("services", {}).pop(subdomain, None)
+            save_config(cfg)
+        log(subdomain, "Taken off the list. Its files, nginx config and DNS were left alone.")
+        return jsonify({"ok": True, "message": f"{subdomain} is no longer listed. Nothing on the Pi was changed."})
 
     log(subdomain, f"Removing {svc_fqdn(subdomain, svc)}")
 
@@ -1240,59 +1378,436 @@ def delete():
         return jsonify({"ok": False, "error": f"{subdomain} removed, but the Nginx reload failed — check its logs."})
     return jsonify({"ok": True, "message": f"{subdomain} removed."})
 
+# ── Imported sites ────────────────────────────────────────────────────────────
+# Sites set up by hand before ProxDeploy (or outside it) can be listed without
+# ProxDeploy ever rewriting their nginx config. Importing keeps an exact copy of
+# the config files involved in ADOPT_DIR. Pause and Sleep take the site's file
+# out of sites-enabled and put the paused page in its place; Resume, and
+# anything else that would regenerate the config, writes the originals back
+# byte for byte. Removing an imported site only takes it off the list.
+ADOPT_DIR = os.path.join(BASE_DIR, "adopted")
+DASHBOARD_PORT = int(os.environ.get("PORT", "2096"))
+
+def _server_blocks(text):
+    """(server_names, listen_ports, root, proxy_port, is_default) per server block."""
+    out = []
+    for m in re.finditer(r'\bserver\s*\{', text):
+        depth, i = 1, m.end()
+        while depth and i < len(text):
+            depth += {"{": 1, "}": -1}.get(text[i], 0); i += 1
+        body = text[m.end():i - 1]
+        names = [n.lower() for blk in re.findall(r'^\s*server_name\s+([^;]+);', body, re.M) for n in blk.split()]
+        listens = re.findall(r'^\s*listen\s+([^;]+);', body, re.M)
+        ports = []
+        for l in listens:
+            mm = re.match(r'(?:[\d.]+:|\[[^\]]*\]:)?(\d+)', l.strip())
+            if mm:
+                ports.append(int(mm.group(1)))
+        root = (re.findall(r'^\s*root\s+([^;]+);', body, re.M) or [None])[0]
+        proxy = re.findall(r'proxy_pass\s+https?://(?:127\.0\.0\.1|localhost):(\d+)', body)
+        default = any("default_server" in l for l in listens) or names in ([], ["_"])
+        out.append((names, ports or [80], root, int(proxy[0]) if proxy else None, default))
+    return out
+
+def import_candidates():
+    """Hostnames this Pi serves (its tunnels and nginx) that ProxDeploy doesn't
+    list, each with the nginx file that answers for it."""
+    services = load_config().get("services", {})
+    known = {svc_fqdn(k, s).lower() for k, s in services.items()}
+    enabled = {}
+    for f in sorted(Path(NGINX_ENABLED).iterdir()) if os.path.isdir(NGINX_ENABLED) else []:
+        try:
+            enabled[f.name] = (f.read_text(), f.is_symlink())
+        except OSError:
+            continue
+    # What each tunnel rule sends where (hostname -> port), on this machine
+    ingress = {}
+    paths = {TUNNEL_CONFIG} | {str(p) for p in Path("/etc").glob("cloudflared*/config.yml")}
+    rule = re.compile(r'^\s*-\s*hostname:\s*["\']?([^"\'\s]+)["\']?\s*\n\s*service:\s*["\']?'
+                      r'https?://(?:localhost|127\.0\.0\.1)(?::(\d+))?', re.M)
+    for path in sorted(paths):
+        try:
+            for host, port in rule.findall(Path(path).read_text()):
+                ingress.setdefault(host.lower(), int(port or 80))
+        except OSError:
+            continue
+    found = {}
+    def add(host, fname, block, port):
+        names, ports, root, proxy, _ = block
+        if host in known or host in found or "*" in host or host in ("localhost", "_"):
+            return
+        if proxy == DASHBOARD_PORT or host == (urlparse(public_url()).hostname or ""):
+            return          # ProxDeploy's own dashboard: never something to pause
+        domain = next((d for d in sorted(DOMAINS, key=len, reverse=True)
+                       if host == d or host.endswith("." + d)), None)
+        found[host] = {"fqdn": host, "file": fname, "port": port, "domain": domain,
+                       "root": root.strip() if root else None, "proxy_port": proxy,
+                       "symlink": enabled[fname][1]}
+    # 1. hosts named in an enabled server block on a port the tunnels reach
+    for fname, (text, _) in enabled.items():
+        for block in _server_blocks(text):
+            for host in block[0]:
+                tport = ingress.get(host)
+                if tport is None and 80 not in block[1]:
+                    continue        # nothing sends this host to that port
+                if tport is not None and tport not in block[1]:
+                    continue
+                add(host, fname, block, tport or 80)
+    # 2. tunnel hosts that land on a port's default server (no name match)
+    for host, tport in ingress.items():
+        if host in found or host in known or tport == 80:
+            continue
+        for fname, (text, _) in enabled.items():
+            block = next((b for b in _server_blocks(text) if tport in b[1] and b[4]), None)
+            if block:
+                add(host, fname, block, tport)
+                break
+    return sorted(found.values(), key=lambda c: c["fqdn"])
+
+def adopted_error(svc, action):
+    if svc and svc.get("adopted"):
+        return jsonify({"ok": False, "error": f"This site was imported, so ProxDeploy doesn't change its nginx "
+                        f"config and can't {action}."})
+    return None
+
+def _write_root_file(path, data):
+    """Write a config file that may belong to root (chown it to us first)."""
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        run_cmd(f"sudo chown {os.getuid()}:{os.getgid()} {path}")
+    with open(path, "w") as f:
+        f.write(data)
+
+def adopted_take_down(key, svc):
+    """Before the paused page goes in: switch off the site's own nginx file."""
+    nf = svc.get("nginx_file")
+    link = os.path.join(NGINX_ENABLED, nf or "")
+    if nf and nf != key and os.path.islink(link):
+        os.remove(link)
+
+def restore_adopted(key, svc):
+    """Put an imported site's original nginx files back exactly as they were."""
+    files = svc.get("adopt_files") or {}
+    for name, was in files.items():
+        if not re.fullmatch(r'[A-Za-z0-9._\-]+', name):
+            continue
+        avail, link = os.path.join(NGINX_SITES, name), os.path.join(NGINX_ENABLED, name)
+        saved = os.path.join(ADOPT_DIR, name)
+        if was.get("existed") and os.path.exists(saved):
+            original = Path(saved).read_text()
+            if not os.path.exists(avail) or Path(avail).read_text() != original:
+                _write_root_file(avail, original)
+            if was.get("enabled") and not os.path.lexists(link):
+                os.symlink(avail, link)
+            elif not was.get("enabled") and os.path.islink(link):
+                os.remove(link)
+        elif not was.get("existed"):
+            for path in (link, avail):
+                if os.path.lexists(path):
+                    os.remove(path)
+    return os.path.join(NGINX_SITES, svc.get("nginx_file") or key)
+
+@app.route("/api/import/candidates")
+@login_required
+def import_list():
+    return jsonify({"ok": True, "sites": import_candidates()})
+
+@app.route("/api/import", methods=["POST"])
+@login_required
+def import_site():
+    """List an existing site in ProxDeploy without changing it."""
+    data = request.json or {}
+    fqdn = (data.get("fqdn") or "").strip().lower()
+    cand = next((c for c in import_candidates() if c["fqdn"] == fqdn), None)
+    if not cand:
+        return jsonify({"ok": False, "error": f"{fqdn or 'That site'} isn't an unlisted site on this Pi."})
+    if not cand["domain"]:
+        return jsonify({"ok": False, "error": f"{fqdn} isn't on a domain ProxDeploy knows. Connect its domain first."})
+    if not cand["symlink"]:
+        return jsonify({"ok": False, "error": f"{fqdn} is served by {NGINX_ENABLED}/{cand['file']}, a plain file "
+                        f"rather than a link to sites-available. Move it to sites-available and link it first."})
+    domain = cand["domain"]
+    label = fqdn[:-len(domain)].rstrip(".") if fqdn != domain else "@"
+    key = service_key("" if label == "@" else label, domain)
+    if not valid_subdomain(key) or key in load_config().get("services", {}):
+        return jsonify({"ok": False, "error": f"The name {key!r} is already taken in ProxDeploy."})
+    os.makedirs(ADOPT_DIR, mode=0o700, exist_ok=True)
+    files = {}
+    for name in {cand["file"], key}:
+        avail = os.path.join(NGINX_SITES, name)
+        existed = os.path.exists(avail)
+        files[name] = {"existed": existed, "enabled": os.path.lexists(os.path.join(NGINX_ENABLED, name))}
+        if existed:
+            with open(avail) as f, open(os.path.join(ADOPT_DIR, name), "w") as out:
+                out.write(f.read())
+    # ProxDeploy must be able to swap in the paused page later
+    for name in files:
+        avail = os.path.join(NGINX_SITES, name)
+        if os.path.exists(avail) and not os.access(avail, os.W_OK):
+            run_cmd(f"sudo chown {os.getuid()}:{os.getgid()} {avail}", name=key)
+    record = {
+        "domain": domain, "fqdn": fqdn, "status": "online", "adopted": True,
+        "nginx_file": cand["file"], "adopt_files": files, "project": "Imported",
+        "deployed_at": datetime.now().isoformat(),
+    }
+    if cand["proxy_port"]:
+        record["port"] = str(cand["proxy_port"])
+    if cand["root"]:
+        record["web_root"] = cand["root"]
+    with config_lock:
+        cfg = load_config()
+        cfg.setdefault("services", {})[key] = record
+        save_config(cfg)
+    log(key, f"Imported {fqdn} (served by {cand['file']}). Its nginx config was saved and is never rewritten.")
+    return jsonify({"ok": True, "key": key, "message": f"{fqdn} is now listed. ProxDeploy keeps its nginx config as it is."})
+
 # ── Pause / Resume ────────────────────────────────────────────────────────────
+def site_units(svc):
+    """The site's own systemd unit plus its extensions' units."""
+    units = [svc.get("service_name") or ""]
+    units += [ext.get("service_name") or "" for ext in (svc.get("extensions") or {}).values()]
+    return [u for u in units if u]
+
+def unit_enabled(unit):
+    if not valid_unit(unit):
+        return False
+    if not unit.endswith(".service"):
+        unit += ".service"
+    try:
+        out = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() == "enabled"
+    except Exception:
+        return False
+
+def stop_units_for_pause(svc, name):
+    """Stop the site's apps, and switch off the ones that start at boot, so a
+    reboot can't bring a paused app back. Returns the units it switched off,
+    to switch back on at resume."""
+    disabled = []
+    for unit in site_units(svc):
+        systemctl_unit("stop", unit, name)
+        if unit_enabled(unit) and systemctl_unit("disable", unit, name):
+            disabled.append(unit)
+    return disabled
+
+def start_units_after_pause(svc, name):
+    """Undo stop_units_for_pause. Returns False if the main app failed to start."""
+    for unit in svc.get("pause_disabled_units") or []:
+        systemctl_unit("enable", unit, name)
+    ok = True
+    for i, unit in enumerate(site_units(svc)):
+        started = systemctl_unit("start", unit, name)
+        if i == 0 and svc.get("service_name"):
+            ok = started
+    return ok
+
+IDLE_PAGE = "waking"
+
+def idle_fields(svc, idle):
+    """What a pause records about idle sleep. Asleep: remember the page the
+    owner had picked, to offer again after waking. A pause by hand ends sleep."""
+    if idle:
+        prev = svc.get("pause_page") if svc.get("status") != "paused" else svc.get("idle_prev_page")
+        return {"idle_slept": True, "idle_prev_page": prev}
+    return {"idle_slept": None, "idle_prev_page": None}
+
+def pause_message(subdomain, already, page_name, node=None, opts=None, direct=None, note=""):
+    where = f" on {node}" if node else ""
+    msg = f"{subdomain} {'page updated' if already else 'paused'}{where} ({page_name})."
+    until = pausepages.until_of(opts)
+    if until:
+        msg += f" Resumes by itself at {until.strftime('%Y-%m-%d %H:%M UTC')}."
+    if direct:
+        msg += (f" Its tunnel goes straight to port {direct}, so nginx now answers on that port"
+                " while the site is paused.")
+    return msg + note
+
+def check_direct_answer(port, fqdn, status):
+    """After a reload, make sure nginx really took over the app's port. A
+    reload is graceful, so old workers may answer for a moment: retry briefly."""
+    for attempt in range(8):
+        try:
+            r = requests.get(f"http://127.0.0.1:{port}/", headers={"Host": fqdn}, timeout=5, allow_redirects=False)
+            if r.status_code == status:
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(0.5)
+    return False
+
 @app.route("/api/pause", methods=["POST"])
 @login_required
 def pause():
-    subdomain, svc, err = get_service_or_error(request.json)
-    if err:
-        return err
-    if svc.get("status") == "paused":
-        return jsonify({"ok": False, "error": f"{subdomain} is already paused."})
+    return jsonify(do_pause(request.json or {}))
 
-    log(subdomain, f"Pausing {svc_fqdn(subdomain, svc)}")
+def do_pause(data, idle=False):
+    """Pause a site, or change the page of a site that is already paused.
+    Returns {"ok": ..., "message"/"error": ...}. idle: ProxDeploy is putting
+    the site to sleep after no visits (shows the wake page).
+
+    Optional body keys choose the page (see pausepages.py): page, title,
+    message, eta, link_url, link_text, until. Without them the default page is
+    used, or, for an already paused site, nothing is changed. For an already
+    paused site, a request without `page` changes only the keys it sends (so
+    `until` alone moves the back-at time; an empty `until` clears it)."""
+    subdomain, svc, err = get_service_or_error(data)
+    if err:
+        return err.get_json() if hasattr(err, "get_json") else {"ok": False, "error": "Unknown site."}
+    already = svc.get("status") == "paused"
+    if already and not pausepages.has_page_options(data) and "until" not in data:
+        return {"ok": False, "error": f"{subdomain} is already paused. Pass page options to change its page."}
+    if already and not data.get("page"):
+        merged = dict(svc.get("pause_page") or {})
+        if merged.get("page") == IDLE_PAGE and not idle:   # asleep: start from the owner's page
+            merged = dict(svc.get("idle_prev_page") or {})
+        if "until" not in data and pausepages.until_of(merged) and \
+                pausepages.until_of(merged) <= datetime.now(timezone.utc):
+            merged.pop("until")      # a back-at time that already passed
+        merged.update({k: data[k] for k in pausepages.OPTION_KEYS if k in data})
+        data = merged
+    opts, perr = pausepages.clean_options(data, allow_hidden=idle)
+    if perr:
+        return {"ok": False, "error": perr}
+    fqdn = svc_fqdn(subdomain, svc)
+    page_name = pausepages.PAGES[opts["page"]]["name"]
+    paused_at = svc.get("paused_at") if already else datetime.now().isoformat()
+
+    log(subdomain, f"{'Changing the paused page of' if already else 'Pausing'} {fqdn} ({page_name})")
 
     node = svc_node(svc)
     if is_remote(node):
-        ok, res = node_api(node, "POST", "/agent/pause", {"key": subdomain})
+        status, html = render_pause_page(opts, fqdn)
+        ok, res = node_api(node, "POST", "/agent/pause", {"key": subdomain, "status": status, "html": html})
         if not ok:
             log(subdomain, f"Node '{node}' could not pause the site: {res}", "ERROR")
-            return jsonify({"ok": False, "error": res})
-        update_service(subdomain, status="paused", paused_at=datetime.now().isoformat())
-        log(subdomain, "Site paused — visitors now see the paused page.")
-        return jsonify({"ok": True, "message": f"{subdomain} paused on {node}."})
+            return {"ok": False, "error": res}
+        update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts,
+                       **idle_fields(svc, idle))
+        res = res if isinstance(res, dict) else {}
+        note = "" if res.get("page") else \
+               f" Node '{node}' runs an older agent, so it shows its standard paused page."
+        if res.get("warning"):
+            note += " " + res["warning"]
+        log(subdomain, f"Paused page set: {page_name}." + note)
+        return {"ok": True, "message": pause_message(subdomain, already, page_name, node, opts,
+                                                             res.get("direct_port"), note)}
 
-    # Stop the app process first (frees RAM/CPU) — extensions' apps too
-    unit = svc.get("service_name") or ""
-    if unit:
-        systemctl_unit("stop", unit, subdomain)
-    for ext in (svc.get("extensions") or {}).values():
-        if ext.get("service_name"):
-            systemctl_unit("stop", ext["service_name"], subdomain)
+    direct = direct_tunnel_port(fqdn)
+    if svc.get("adopted") and not already:
+        adopted_take_down(subdomain, svc)
+    disabled = list(svc.get("pause_disabled_units") or []) if already else []
+    if not already:
+        # Stop the apps first: frees RAM/CPU, and frees the port for nginx when
+        # the tunnel goes straight to the app.
+        disabled = stop_units_for_pause(svc, subdomain)
 
-    # Swap nginx config for the 'paused' page
+    def roll_back():
+        try:
+            if already:      # put the previous page back
+                write_paused_config(subdomain, fqdn, svc.get("pause_page"), direct, bool(svc.get("adopted")))
+            else:
+                write_site_config(subdomain, svc)
+                remove_pause_page(subdomain)
+            reload_nginx(subdomain)
+            if not already:
+                start_units_after_pause(dict(svc, pause_disabled_units=disabled), subdomain)
+        except Exception as e:
+            log(subdomain, f"Rollback failed: {e}", "ERROR")
+
     try:
-        write_paused_config(subdomain, svc_fqdn(subdomain, svc))
+        write_paused_config(subdomain, fqdn, opts, direct, bool(svc.get("adopted")))
     except Exception as e:
         log(subdomain, f"Failed to write paused config: {e}", "ERROR")
-        return jsonify({"ok": False, "error": "Could not write paused Nginx config — check logs."})
+        roll_back()
+        return {"ok": False, "error": f"Could not write the paused page: {e}"}
 
     ok, _ = reload_nginx(subdomain)
     if not ok:
-        # Roll back so the site isn't left half-broken
         log(subdomain, "Nginx rejected paused config — rolling back.", "ERROR")
-        try:
-            write_site_config(subdomain, svc)
-            reload_nginx(subdomain)
-            if unit:
-                systemctl_unit("start", unit, subdomain)
-        except Exception as e:
-            log(subdomain, f"Rollback failed: {e}", "ERROR")
-        return jsonify({"ok": False, "error": "Nginx reload failed — pause rolled back."})
+        roll_back()
+        return {"ok": False, "error": "Nginx reload failed — pause rolled back."}
 
-    update_service(subdomain, status="paused", paused_at=datetime.now().isoformat())
-    log(subdomain, "Site paused — visitors now see the paused page.")
-    return jsonify({"ok": True, "message": f"{subdomain} paused."})
+    note = ""
+    if direct and not check_direct_answer(direct, fqdn, pausepages.status_of(opts)):
+        note = (f" Nginx could not take over port {direct} (is something else still using it?),"
+                " so visitors may see Cloudflare's error page instead.")
+        log(subdomain, note.strip(), "WARN")
+    update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts,
+                   pause_disabled_units=disabled, pause_direct_port=direct, **idle_fields(svc, idle))
+    log(subdomain, f"Paused page set: {page_name} — visitors now see it.")
+    return {"ok": True, "message": pause_message(subdomain, already, page_name, None, opts, direct, note)}
+
+@app.route("/api/pause/pages")
+@login_required
+def pause_pages():
+    """The page library, with each page's defaults."""
+    return jsonify({"ok": True, "pages": pausepages.catalog(), "themes": pausepages.themes(),
+                    "limits": pausepages.LIMITS})
+
+@app.route("/api/pause/preview", methods=["POST"])
+@login_required
+def pause_preview():
+    """Render a page without pausing anything (for the dashboard preview)."""
+    data = request.json or {}
+    opts, perr = pausepages.clean_options(data)
+    if perr:
+        return jsonify({"ok": False, "error": perr})
+    key = (data.get("subdomain") or "").strip().lower()
+    svc = load_config().get("services", {}).get(key) if valid_subdomain(key) else None
+    fqdn = svc_fqdn(key, svc) if svc else "example.com"
+    status, html = pausepages.render(opts, fqdn, preview=True)
+    return jsonify({"ok": True, "status": status, "html": html})
+
+def resume_site(subdomain):
+    """Resume a paused site. Returns (ok, message). Used by the API and by the
+    back-at timer."""
+    svc = load_config().get("services", {}).get(subdomain)
+    if not svc:
+        return False, f"{subdomain} doesn't exist."
+    if svc.get("status") != "paused":
+        return False, f"{subdomain} is not paused."
+
+    log(subdomain, f"Resuming {svc_fqdn(subdomain, svc)}")
+    # Keep the page choice for the next pause (the dashboard offers it again),
+    # but not its back-at time, which only made sense for this pause.
+    page = svc.get("idle_prev_page") if svc.get("idle_slept") else svc.get("pause_page")
+    remembered = {k: v for k, v in (page or {}).items() if k != "until"} or None
+    cleared = dict(status="online", paused_at=None, pause_page=remembered,
+                   pause_disabled_units=None, pause_direct_port=None,
+                   idle_slept=None, idle_prev_page=None)
+    if svc.get("idle_sleep_days"):   # start the idle clock again
+        cleared["last_visit"] = time.time()
+
+    node = svc_node(svc)
+    if is_remote(node):
+        ok, res = node_api(node, "POST", "/agent/resume", {"key": subdomain})
+        if not ok:
+            log(subdomain, f"Node '{node}' could not resume the site: {res}", "ERROR")
+            return False, res
+        update_service(subdomain, **cleared)
+        log(subdomain, "Site resumed.")
+        return True, f"{subdomain} resumed on {node}."
+
+    # Restore the real nginx config (including any path extensions)
+    try:
+        write_site_config(subdomain, svc)
+    except Exception as e:
+        log(subdomain, f"Failed to restore Nginx config: {e}", "ERROR")
+        return False, "Could not restore Nginx config — check logs."
+
+    # Reload first: if nginx was answering on the app's own port (tunnel-direct
+    # sites), the app can only start once nginx lets go of it.
+    ok, _ = reload_nginx(subdomain)
+    unit_ok = start_units_after_pause(svc, subdomain)
+    if not ok:
+        log(subdomain, "Nginx reload failed on resume.", "ERROR")
+        return False, "Nginx reload failed — check logs."
+
+    remove_pause_page(subdomain)
+    update_service(subdomain, **cleared)
+    log(subdomain, "Site resumed.")
+    if not unit_ok:
+        return True, f"{subdomain} resumed, but its app service failed to start — check logs."
+    return True, f"{subdomain} resumed."
 
 @app.route("/api/resume", methods=["POST"])
 @login_required
@@ -1300,47 +1815,316 @@ def resume():
     subdomain, svc, err = get_service_or_error(request.json)
     if err:
         return err
-    if svc.get("status") != "paused":
-        return jsonify({"ok": False, "error": f"{subdomain} is not paused."})
+    ok, msg = resume_site(subdomain)
+    return jsonify({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
 
-    log(subdomain, f"Resuming {svc_fqdn(subdomain, svc)}")
+# ── Cloudflare edge cache (see cfcache.py) ───────────────────────────────────
+CACHE_ON = os.environ.get("CF_CACHE", "1").strip() not in ("0", "false", "off", "no")
+CONTENT_CHANGING = {"/agent/deploy", "/agent/update", "/agent/delete", "/agent/pause", "/agent/resume"}
+CACHE_SYNC_EVERY = 600
 
-    node = svc_node(svc)
-    if is_remote(node):
-        ok, res = node_api(node, "POST", "/agent/resume", {"key": subdomain})
+def cacheable(svc):
+    """Static files only: no app, no redirect, and no app mounted at a path
+    (the cache rule matches a whole hostname)."""
+    if svc.get("port") or svc.get("redirect_to") or svc.get("adopted"):
+        return False
+    return not any(ext.get("port") for ext in (svc.get("extensions") or {}).values())
+
+def cache_plan():
+    """{zone_id: (token, [hostnames])} for every configured domain."""
+    plan = {d: (z, domain_token(d), []) for d, z in DOMAINS.items()}
+    for key, svc in load_config().get("services", {}).items():
+        d = svc_domain(svc)
+        if d in plan and cacheable(svc):
+            plan[d][2].append(svc_fqdn(key, svc))
+    return {z: (tok, hosts) for d, (z, tok, hosts) in plan.items() if z and tok}
+
+def sync_cache_rules(force=False):
+    if not CACHE_ON:
+        return
+    for zone, (token, hosts) in cache_plan().items():
+        cfcache.sync_zone(zone, token, hosts, force=force)
+
+def purge_site_cache(key):
+    """Drop Cloudflare's copies of a site after it changed, in the background."""
+    if not CACHE_ON:
+        return
+    svc = load_config().get("services", {}).get(key)
+    if not svc or not cacheable(svc):
+        return
+    zone = DOMAINS.get(svc_domain(svc))
+    st = cfcache.status().get(zone)
+    if not zone or not st or not st.get("ok"):
+        return          # no rule there, so Cloudflare holds no HTML copy to drop
+    fqdn = svc_fqdn(key, svc)
+    def run():
+        ok, msg = cfcache.purge_host(zone, domain_token(svc_domain(svc)), fqdn)
         if not ok:
-            log(subdomain, f"Node '{node}' could not resume the site: {res}", "ERROR")
-            return jsonify({"ok": False, "error": res})
-        update_service(subdomain, status="online", paused_at=None)
-        log(subdomain, "Site resumed.")
-        return jsonify({"ok": True, "message": f"{subdomain} resumed on {node}."})
+            log(key, f"Could not clear Cloudflare's cached copy: {msg}", "WARN")
+    threading.Thread(target=run, daemon=True).start()
 
-    # Restore the real nginx config (including any path extensions)
+def site_cache_state(svc):
+    """What the dashboard shows for a site: on, off, or why not."""
+    if not cacheable(svc):
+        return None
+    if not CACHE_ON:
+        return "off (CF_CACHE=0)"
+    st = cfcache.status().get(DOMAINS.get(svc_domain(svc)))
+    if not st:
+        return "starting"
+    return "on" if st["ok"] else st["error"]
+
+@app.route("/api/cache/sync", methods=["POST"])
+@login_required
+def cache_sync_now():
+    """Re-apply the cache rules now (e.g. right after giving the token the
+    Cache Rules permission)."""
+    sync_cache_rules(force=True)
+    st = cfcache.status()
+    bad = [s["error"] for s in st.values() if not s["ok"]]
+    if bad:
+        return jsonify({"ok": False, "error": bad[0]})
+    return jsonify({"ok": True, "message": f"Cloudflare caches {sum(s['hosts'] for s in st.values())} static sites."})
+
+# ── Back-at timer ─────────────────────────────────────────────────────────────
+_retry_after = {}   # site -> monotonic time before which a failed resume isn't retried
+
+def resume_due_sites(now=None):
+    """Resume every paused site whose back-at time has passed."""
+    now = now or datetime.now(timezone.utc)
+    for key, svc in list(load_config().get("services", {}).items()):
+        if svc.get("status") != "paused":
+            continue
+        until = pausepages.until_of(svc.get("pause_page"))
+        if not until or until > now or _retry_after.get(key, 0) > time.monotonic():
+            continue
+        log(key, f"Back-at time {until.strftime('%Y-%m-%d %H:%M UTC')} reached — resuming.")
+        try:
+            ok, msg = resume_site(key)
+        except Exception as e:
+            ok, msg = False, str(e)
+        if ok:
+            _retry_after.pop(key, None)
+        else:
+            _retry_after[key] = time.monotonic() + 300
+            log(key, f"Timed resume failed, retrying in 5 minutes: {msg}", "ERROR")
+
+# ── Idle sleep ────────────────────────────────────────────────────────────────
+# Off by default. A site with idle_sleep_days set logs real visits (browsers,
+# not bots or the monitor; see VISITS_CONF). When none has come for that many
+# days, it is paused with a "waking" page whose script asks
+# /api/public/wake to start it again, and reloads once it answers.
+IDLE_CHOICES = (1, 3, 7, 14, 30)
+IDLE_CHECK_EVERY = 600
+WAKE_THROTTLE = 30
+_last_wake = {}
+
+def public_url():
+    """The controller's public address, which wake pages call. PUBLIC_URL in
+    .env, else the address the dashboard was last opened at."""
+    url = (os.environ.get("PUBLIC_URL") or load_config().get("public_url") or "").strip()
+    if not url.startswith("https://"):
+        return ""
+    return url if url.endswith("/") else url + "/"
+
+def _stat_visits(path):
     try:
-        write_site_config(subdomain, svc)
+        st = os.stat(path)
+        return {"size": st.st_size, "mtime": st.st_mtime}
+    except OSError:
+        return None
+
+def visit_times():
+    """{site: {size, mtime}} for every site with idle sleep on, local and remote."""
+    services = load_config().get("services", {})
+    out, remote = {}, {}
+    for key, svc in services.items():
+        if not svc.get("idle_sleep_days"):
+            continue
+        node = svc_node(svc)
+        if is_remote(node):
+            remote.setdefault(node, []).append(key)
+        else:
+            out[key] = _stat_visits(visit_log_path(key))
+    for node, keys in remote.items():
+        ok, res = node_api(node, "GET", "/agent/visits", timeout=10)
+        got = (res or {}).get("visits", {}) if ok and isinstance(res, dict) else {}
+        for key in keys:
+            out[key] = got.get(key)
+    return out
+
+def check_idle_sites(now=None):
+    """Note new visits, and put to sleep sites that had none for long enough."""
+    now = now or time.time()
+    services = load_config().get("services", {})
+    times = visit_times()
+    for key, svc in services.items():
+        days = svc.get("idle_sleep_days")
+        if not days or svc.get("status") != "online":
+            continue
+        last = svc.get("last_visit") or now
+        seen = times.get(key)
+        # An empty file is one logrotate just made: it says nothing about visits.
+        if seen and seen["size"] > 0 and seen["mtime"] > last:
+            last = seen["mtime"]
+            update_service(key, last_visit=last)
+        elif not svc.get("last_visit"):
+            update_service(key, last_visit=now)
+        if now - last < days * 86400:
+            continue
+        if not public_url():
+            continue          # nothing could wake it: stay up
+        res = sleep_site(key, svc, f"No visits for {days} day{'s' if days != 1 else ''} — going to sleep until someone opens it.")
+        if not res.get("ok"):
+            log(key, f"Could not go to sleep: {res.get('error')}", "ERROR")
+            update_service(key, last_visit=now)   # try again after another full period
+
+def wake_site(key):
+    try:
+        ok, msg = resume_site(key)
+        log(key, "Woken by a visitor." if ok else f"Could not wake up: {msg}", "INFO" if ok else "ERROR")
     except Exception as e:
-        log(subdomain, f"Failed to restore Nginx config: {e}", "ERROR")
-        return jsonify({"ok": False, "error": "Could not restore Nginx config — check logs."})
+        log(key, f"Could not wake up: {e}", "ERROR")
 
-    # Start the app process back up — extensions' apps too
-    unit = svc.get("service_name") or ""
-    unit_ok = True
-    if unit:
-        unit_ok = systemctl_unit("start", unit, subdomain)
-    for ext in (svc.get("extensions") or {}).values():
-        if ext.get("service_name"):
-            systemctl_unit("start", ext["service_name"], subdomain)
+@app.route("/api/public/wake", methods=["POST", "OPTIONS"])
+def public_wake():
+    """Called by a sleeping site's page in the visitor's browser (no login).
+    Body: the site's hostname. It can only wake a site that idle sleep put to
+    sleep, at most once every WAKE_THROTTLE seconds, and says nothing back."""
+    resp = jsonify({"ok": True})
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    if request.method == "OPTIONS":
+        return resp, 204
+    raw = request.get_data(cache=False, as_text=True)[:300].strip()
+    if raw.startswith("{"):
+        try:
+            raw = str((json.loads(raw) or {}).get("fqdn") or "")
+        except ValueError:
+            raw = ""
+    fqdn = raw.lower()
+    for key, svc in load_config().get("services", {}).items():
+        if svc_fqdn(key, svc).lower() != fqdn:
+            continue
+        if svc.get("status") == "paused" and svc.get("idle_slept"):
+            now = time.monotonic()
+            with _wake_lock:
+                if now - _last_wake.get(key, -WAKE_THROTTLE) >= WAKE_THROTTLE:
+                    _last_wake[key] = now
+                    threading.Thread(target=wake_site, args=(key,), daemon=True).start()
+        break
+    return resp, 202
 
-    ok, _ = reload_nginx(subdomain)
-    if not ok:
-        log(subdomain, "Nginx reload failed on resume.", "ERROR")
-        return jsonify({"ok": False, "error": "Nginx reload failed — check logs."})
+_wake_lock = threading.Lock()
 
-    update_service(subdomain, status="online", paused_at=None)
-    log(subdomain, "Site resumed.")
-    if not unit_ok:
-        return jsonify({"ok": True, "message": f"{subdomain} resumed, but its app service failed to start — check logs."})
-    return jsonify({"ok": True, "message": f"{subdomain} resumed."})
+def sleep_site(key, svc, reason):
+    """Put a site to sleep now: paused with the waking page, woken by the next
+    visitor. Returns the do_pause result."""
+    theme = (svc.get("pause_page") or {}).get("theme")
+    log(key, reason)
+    return do_pause({"subdomain": key, "page": IDLE_PAGE, **({"theme": theme} if theme else {})}, idle=True)
+
+@app.route("/api/sleep", methods=["POST"])
+@login_required
+def sleep_now():
+    """Put a site to sleep right away, without waiting for idle sleep. Works
+    whether or not idle sleep is on; the next visitor wakes it."""
+    data = request.json or {}
+    subdomain, svc, err = get_service_or_error(data)
+    if err:
+        return err
+    if svc.get("redirect_to"):
+        return jsonify({"ok": False, "error": "A redirect has nothing to put to sleep."})
+    if not svc.get("service_name"):
+        return jsonify({"ok": False, "error": f"{subdomain} has no app service to stop, so sleeping saves nothing."})
+    if svc.get("status") == "paused":
+        return jsonify({"ok": False, "error": f"{subdomain} is already "
+                        f"{'asleep' if svc.get('idle_slept') else 'paused'}."})
+    if svc.get("status") != "online":
+        return jsonify({"ok": False, "error": f"{subdomain} is busy ({svc.get('status')}). Try again when it's online."})
+    if not public_url():
+        return jsonify({"ok": False, "error": "ProxDeploy doesn't know its public address yet, so a sleeping "
+                        "site couldn't wake. Set PUBLIC_URL in .env (e.g. https://deploy.example.com/)."})
+    res = sleep_site(subdomain, svc, "Put to sleep by hand — the next visitor wakes it.")
+    if res.get("ok"):
+        res["message"] = f"{subdomain} is asleep. It wakes up when someone opens it."
+    return jsonify(res)
+
+@app.route("/api/idle", methods=["POST"])
+@login_required
+def idle_setting():
+    """Turn idle sleep on (days: 1, 3, 7, 14 or 30) or off (0) for one site."""
+    data = request.json or {}
+    subdomain, svc, err = get_service_or_error(data)
+    if err:
+        return err
+    aerr = adopted_error(svc, 'log its visits for idle sleep (Sleep now still works)')
+    if aerr:
+        return aerr
+    try:
+        days = int(data.get("days") or 0)
+    except (TypeError, ValueError):
+        days = -1
+    if days and days not in IDLE_CHOICES:
+        return jsonify({"ok": False, "error": f"Choose one of {', '.join(map(str, IDLE_CHOICES))} days, or 0 for off."})
+    if days:
+        if svc.get("redirect_to"):
+            return jsonify({"ok": False, "error": "A redirect has nothing to put to sleep."})
+        if not svc.get("service_name"):
+            return jsonify({"ok": False, "error": f"{subdomain} has no app service to stop, so sleeping saves nothing."})
+        if not public_url():
+            return jsonify({"ok": False, "error": "ProxDeploy doesn't know its public address yet, so a sleeping "
+                            "site couldn't wake. Set PUBLIC_URL in .env (e.g. https://deploy.example.com/)."})
+    node = svc_node(svc)
+    was = svc.get("idle_sleep_days")
+    fields = {"idle_sleep_days": days or None, "last_visit": time.time() if days else None}
+    if bool(days) != bool(was):
+        if is_remote(node):
+            ok, res = node_api(node, "POST", "/agent/idle", {"key": subdomain, "enabled": bool(days)})
+            if not ok:
+                msg = res if "404" not in str(res) else f"Node '{node}' runs an older agent without idle sleep."
+                return jsonify({"ok": False, "error": msg})
+        else:
+            if days and not os.path.exists(VISITS_CONF):
+                return jsonify({"ok": False, "error": f"This Pi can't log visits yet: {VISITS_CONF} is missing (see the README)."})
+            update_service(subdomain, **fields)
+            if svc.get("status") != "paused":
+                if not regen_config_with_rollback(subdomain, load_config()["services"][subdomain]):
+                    update_service(subdomain, idle_sleep_days=was, last_visit=svc.get("last_visit"))
+                    return jsonify({"ok": False, "error": "Nginx rejected the change, so it was undone."})
+    update_service(subdomain, **fields)
+    if not days and svc.get("idle_slept") and svc.get("status") == "paused":
+        resume_site(subdomain)   # asleep, and sleeping is now off: wake it
+    log(subdomain, f"Idle sleep {'on: sleeps after ' + str(days) + ' day' + ('s' if days != 1 else '') + ' without visits' if days else 'off'}.")
+    return jsonify({"ok": True, "message": f"{subdomain}: " + (
+        f"sleeps after {days} day{'s' if days != 1 else ''} without visits, and wakes when someone opens it."
+        if days else "idle sleep is off.")})
+
+def _resume_timer_loop():
+    next_idle = time.monotonic() + 60
+    next_cache = time.monotonic() + 30
+    while True:
+        try:
+            resume_due_sites()
+        except Exception as e:
+            print(f"resume timer: {e}", flush=True)
+        if time.monotonic() >= next_idle:
+            next_idle = time.monotonic() + IDLE_CHECK_EVERY
+            try:
+                with app.app_context():
+                    check_idle_sites()
+            except Exception as e:
+                print(f"idle check: {e}", flush=True)
+        if time.monotonic() >= next_cache:
+            next_cache = time.monotonic() + CACHE_SYNC_EVERY
+            try:
+                sync_cache_rules()
+            except Exception as e:
+                print(f"cache sync: {e}", flush=True)
+        time.sleep(20)
+
+def start_resume_timer():
+    threading.Thread(target=_resume_timer_loop, name="resume-timer", daemon=True).start()
 
 # ── Edit metadata (project group / systemd service name) ─────────────────────
 @app.route("/api/edit", methods=["POST"])
@@ -1400,6 +2184,9 @@ def ext_add():
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
+    aerr = adopted_error(svc, 'add path extensions')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Path extensions")
     if guard:
         return guard
@@ -1620,6 +2407,9 @@ def convert_to_extension():
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
+    aerr = adopted_error(svc, 'move it')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Converting a site")
     if guard:
         return guard
@@ -1695,6 +2485,9 @@ def detach_extension():
     subdomain, svc, err = get_service_or_error(data)   # subdomain = the parent
     if err:
         return err
+    aerr = adopted_error(svc, 'move it')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Detaching an extension")
     if guard:
         return guard
@@ -1770,6 +2563,9 @@ def convert_to_subdomain():
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
+    aerr = adopted_error(svc, 'move it')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Renaming or moving a site")
     if guard:
         return guard
@@ -1890,6 +2686,7 @@ def status():
         svc.setdefault("domain", svc_domain(svc))
         svc["fqdn"] = svc_fqdn(key, svc)
         svc["node"] = svc_node(svc)
+        svc["cache"] = site_cache_state(svc)
     return jsonify(services)
 
 @app.route("/api/public/status")
@@ -2198,12 +2995,147 @@ def sysinfo():
     ram_used  = ram_total - ram_avail
     ram_pct   = round(100 * ram_used / ram_total, 1) if ram_total else 0.0
 
+    st = os.statvfs("/")
+    disk_total = st.f_blocks * st.f_frsize // (1024 ** 2)
+    disk_free  = st.f_bavail * st.f_frsize // (1024 ** 2)
+
+    # Same shape as a node agent's /agent/sysinfo, so the machine page and the
+    # fleet tiles show every Pi the same way.
     return jsonify({
+        "node":         LOCAL_NODE,
         "cpu_percent":  cpu_pct,
         "ram_used_mb":  ram_used,
         "ram_total_mb": ram_total,
         "ram_percent":  ram_pct,
+        "disk_used_mb": disk_total - disk_free,
+        "disk_total_mb": disk_total,
     })
+
+def _unit_active(unit):
+    try:
+        out = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=8)
+        return out.stdout.strip() == "active"
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+def tunnel_units():
+    """Every cloudflared service on this machine (one per tunnel)."""
+    try:
+        out = subprocess.run(["systemctl", "list-units", "cloudflared*.service", "--type=service",
+                              "--all", "--no-legend", "--plain"], capture_output=True, text=True, timeout=8)
+        units = sorted({line.split()[0].removesuffix(".service") for line in out.stdout.splitlines()
+                        if line.strip() and not line.split()[0].startswith("cloudflared-update")})
+        return units or ["cloudflared"]
+    except (subprocess.SubprocessError, OSError):
+        return ["cloudflared"]
+
+def tunnel_connections(unit):
+    """Edge connections registered in the tunnel's recent log, or None."""
+    try:
+        out = subprocess.run(["journalctl", "-u", unit, "-n", "200", "--no-pager", "-q"],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.count("Registered tunnel connection") or None
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+def ready_connections():
+    for port in range(20241, 20246):
+        try:
+            r = requests.get(f"http://127.0.0.1:{port}/ready", timeout=1)
+            n = r.json().get("readyConnections")
+            if isinstance(n, int):
+                return n or None
+        except (requests.RequestException, ValueError):
+            continue
+    return None
+
+@app.route("/api/machine/health")
+@login_required
+def machine_health():
+    """This machine's serving stack, in the same shape as a node agent's
+    /agent/health (plus the controller as its own process)."""
+    with open("/proc/uptime") as f:
+        up = int(float(f.read().split()[0]))
+    units = tunnel_units()
+    tunnels = [{"unit": u, "active": _unit_active(u), "connections": tunnel_connections(u)}
+               for u in units]
+    if len(tunnels) == 1 and tunnels[0]["connections"] is None:
+        # No journal access (the app's user isn't in systemd-journal). With a
+        # single tunnel, cloudflared's own metrics server says the same thing,
+        # live: it listens on the first free port from 20241.
+        tunnels[0]["connections"] = ready_connections()
+    return jsonify({
+        "node": LOCAL_NODE, "hostname": os.uname().nodename, "uptime_s": up,
+        "nginx": _unit_active("nginx"),
+        "cloudflared": all(t["active"] for t in tunnels),
+        "tunnel_connections": sum(t["connections"] or 0 for t in tunnels) or None,
+        "tunnels": tunnels,
+        "process": "proxdeploy", "version": "Controller",
+    })
+
+@app.route("/machine")
+@login_required
+def machine():
+    """This Pi's own page: the same machine page every node agent serves."""
+    return render_template(
+        "machine.html", node=LOCAL_NODE, hostname=os.uname().nodename, role="controller",
+        ctl=url_for("index"), static_base=url_for("static", filename=""),
+        urls={"sysinfo": url_for("sysinfo"), "health": url_for("machine_health"),
+              "resources": url_for("resources")})
+
+# ── Health monitor ────────────────────────────────────────────────────────────
+def monitor_targets():
+    """Every site the monitor should check, as a visitor would reach it."""
+    cfg = load_config()
+    return [{"key": key, "fqdn": svc_fqdn(key, svc), "status": svc.get("status", ""),
+             "node": svc_node(svc), "pause_status": pausepages.status_of(svc.get("pause_page"))}
+            for key, svc in cfg.get("services", {}).items()]
+
+def tunnel_settings(path):
+    """protocol / post-quantum from a cloudflared config.yml, without a YAML
+    dependency: both are plain top-level scalars."""
+    out = {"pq": None, "protocol": None}
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return out
+    m = re.search(r"^post-quantum:\s*(\S+)", text, re.M)
+    out["pq"] = bool(m and m.group(1).strip("'\"").lower() in ("true", "yes", "on"))
+    m = re.search(r"^protocol:\s*(\S+)", text, re.M)
+    out["protocol"] = m.group(1).strip("'\"") if m else "auto"
+    return out
+
+def monitor_tunnels():
+    """Tunnel post-quantum status per node. Only this machine's config can be
+    read; a remote node's tunnel is reported as unknown (None)."""
+    out = {}
+    for name, info in NODES.items():
+        out[name] = tunnel_settings(TUNNEL_CONFIG) if info["local"] else {"pq": None, "protocol": None}
+    return out
+
+@app.route("/api/health")
+@login_required
+def health():
+    return jsonify(monitor.snapshot())
+
+@app.route("/api/health/check", methods=["POST"])
+@login_required
+def health_check_now():
+    monitor.check_now()
+    return jsonify({"ok": True, "message": "Checking every site now. Results appear within a minute."})
+
+@app.route("/api/health/test-alert", methods=["POST"])
+@login_required
+def health_test_alert():
+    errors = monitor.send_test()
+    if errors:
+        return jsonify({"ok": False, "error": "; ".join(errors)})
+    return jsonify({"ok": True, "message": "Test alert sent."})
+
+def start_monitor():
+    if os.environ.get("MONITOR", "1") == "0":
+        return
+    monitor.start(monitor_targets, monitor_tunnels, log)
 
 # ── Restart ───────────────────────────────────────────────────────────────────
 @app.route("/api/restart", methods=["POST"])
@@ -2242,6 +3174,8 @@ if __name__ == "__main__":
     os.makedirs(LOG_DIR, exist_ok=True)
     os.makedirs(SERVICES_DIR, exist_ok=True)
     cleanup_stale_statuses()
+    start_monitor()
+    start_resume_timer()
     # Loopback by default: cloudflared and nginx both reach the dashboard on
     # localhost, and nothing else on the LAN needs to. setup.sh writes PORT.
     app.run(host=os.environ.get("BIND", "127.0.0.1"),

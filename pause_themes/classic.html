@@ -1,0 +1,89 @@
+{#- Classic: the original look. Flat background, gradient headline text, one
+    accent dot. Light and dark. -#}
+{% extends "base.html" %}
+{% block css %}
+:root {
+  --bg: #FAFAFA; --fg: #0A0A0A; --mute: #5C5C5C; --line: #E5E5E5;
+  --head-from: #000000; --head-to: #666666;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #000000; --fg: #F5F5F5; --mute: #9B9B9B; --line: #272727;
+          --head-from: #FFFFFF; --head-to: #9B9B9B; }
+}
+body {
+  display: grid; place-items: center; padding: 48px 24px;
+  background: var(--bg); color: var(--fg);
+  font: 400 18px/28px var(--sans);
+}
+main { width: 100%; max-width: 680px; animation: rise 800ms var(--ease) both; }
+.host {
+  display: inline-flex; align-items: center; gap: 8px; margin: 0 0 32px;
+  font: 400 14px/20px var(--mono); color: var(--mute);
+  overflow-wrap: anywhere;
+}
+.dot {
+  width: 8px; height: 8px; flex: none; border-radius: 9999px; background: var(--accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.numeral, h1 {
+  background: linear-gradient(90deg, var(--head-from), var(--head-to));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.numeral { margin: 0 0 16px; font: 600 72px/72px var(--mono); letter-spacing: -0.04em; }
+h1 {
+  margin: 0 0 16px; font-weight: 600; font-size: 36px; line-height: 40px;
+  letter-spacing: -0.02em; text-wrap: balance; overflow-wrap: anywhere;
+}
+.msg { margin: 0; color: var(--mute); text-wrap: pretty; max-width: 36em; overflow-wrap: anywhere; }
+.msg + .msg { margin-top: 16px; }
+.eta {
+  display: inline-flex; gap: 8px; align-items: baseline; margin: 24px 0 0;
+  padding: 4px 12px; border: 1px solid var(--line); border-radius: 9999px;
+  font-size: 14px; line-height: 20px;
+}
+.eta span { color: var(--mute); }
+.eta time { font-variant-numeric: tabular-nums; }
+.soon { margin: 8px 0 0; font-size: 14px; line-height: 20px; color: var(--mute); font-variant-numeric: tabular-nums; }
+.soon:empty { display: none; }
+.actions { margin: 32px 0 0; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 12px; border-radius: 8px;
+  background: var(--fg); color: var(--bg); text-decoration: none;
+  font: 600 16px/24px var(--sans);
+  transition: transform 300ms var(--ease), opacity 300ms var(--ease);
+}
+.btn:hover { transform: translateY(-1px); opacity: 0.88; }
+.btn:active { transform: scale(0.98); }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn svg { width: 16px; height: 16px; }
+@media (min-width: 640px) {
+  h1 { font-size: 48px; line-height: 48px; }
+  .numeral { font-size: 96px; line-height: 96px; }
+}
+@keyframes rise { from { opacity: 0; transform: translateY(16px); filter: blur(8px); } }
+{% endblock %}
+{% block body %}
+<main>
+  <p class="host"><span class="dot" aria-hidden="true"></span>{{ fqdn }}</p>
+{% if numeral %}
+  <p class="numeral" aria-hidden="true">{{ numeral }}</p>
+{% endif %}
+  <h1>{{ title }}</h1>
+{% for p in paragraphs %}
+  <p class="msg">{{ p }}</p>
+{% endfor %}
+{% if eta %}
+  <p class="eta"><span>Expected back</span>{% if until %}<time id="until" datetime="{{ until }}">{{ eta }}</time>{% else %}{{ eta }}{% endif %}</p>
+{% endif %}
+{% if until or wake %}
+  <p class="soon" id="soon" aria-live="polite">{{ soon_text }}</p>
+{% endif %}
+{% if forward %}
+  <p class="soon" id="fwd" aria-live="polite">Taking you there in {{ forward }} seconds.</p>
+{% endif %}
+{% if link_url %}
+  <p class="actions"><a class="btn" href="{{ link_url }}" rel="noopener">{{ link_text }}{{ arrow }}</a></p>
+{% endif %}
+</main>
+{% endblock %}

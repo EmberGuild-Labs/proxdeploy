@@ -1,0 +1,7 @@
+# /etc/sudoers.d/proxdeploy-agent  (edit with: sudo visudo -f /etc/sudoers.d/proxdeploy-agent)
+# Replace NODE_USER with the user the agent runs as. Check the real binary
+# paths first with:  which nginx systemctl git chown rm
+NODE_USER ALL=(ALL) NOPASSWD: /usr/sbin/nginx -t, /usr/bin/systemctl reload nginx
+NODE_USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl stop *, /usr/bin/systemctl restart *
+NODE_USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl enable *.service, /usr/bin/systemctl disable *.service
+NODE_USER ALL=(ALL) NOPASSWD: /usr/bin/git, /usr/bin/chown, /usr/bin/rm -rf /var/www/*

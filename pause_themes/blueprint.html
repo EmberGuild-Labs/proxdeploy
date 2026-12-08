@@ -1,0 +1,103 @@
+{#- Blueprint: an engineering drawing. Flat blueprint blue, a fine grid,
+    a drawing frame, a rubber stamp and a title block. Dark only. -#}
+{% extends "base.html" %}
+{% block scheme %}dark{% endblock %}
+{% block css %}
+:root { --bp: #0B3B8C; --ink: #FFFFFF; --pale: #CFE0FF; --stamp: #FFA3A3; }
+body {
+  display: grid; place-items: center; padding: 24px 16px;
+  background-color: var(--bp); color: var(--pale);
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.2) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.2) 1px, transparent 1px),
+    linear-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+  background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px;
+  font: 400 18px/28px var(--sans);
+}
+main {
+  position: relative; width: 100%; max-width: 680px; padding: 32px 24px 24px;
+  background: var(--bp); border: 1px solid var(--ink);
+}
+main::before { content: ""; position: absolute; inset: 8px; border: 1px solid var(--ink); pointer-events: none; }
+main > * { position: relative; }
+.host { margin: 0 0 16px; font: 400 14px/20px var(--mono); color: var(--pale); overflow-wrap: anywhere; }
+.numeral { margin: 0 0 8px; font: 600 60px/60px var(--mono); color: var(--ink); }
+h1 {
+  margin: 0; color: var(--ink); font-weight: 600; font-size: 36px; line-height: 40px;
+  letter-spacing: -0.02em; text-wrap: balance; overflow-wrap: anywhere;
+}
+.dim { display: flex; align-items: center; gap: 8px; margin: 16px 0 24px; color: var(--pale); font: 400 12px/16px var(--mono); }
+.dim i { position: relative; flex: 1; height: 16px; }
+.dim i::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: currentColor; }
+.dim i::after { content: ""; position: absolute; top: 4px; width: 8px; height: 8px; background: currentColor; }
+.dim .a { animation: draw-a 1200ms var(--ease) both; }
+.dim .a::after { left: 0; clip-path: polygon(0 50%, 100% 0, 100% 100%); }
+.dim .b { animation: draw-b 1200ms var(--ease) both; }
+.dim .b::after { right: 0; clip-path: polygon(100% 50%, 0 0, 0 100%); }
+.dim span { flex: none; }
+.msg { margin: 0; color: var(--pale); text-wrap: pretty; max-width: 36em; overflow-wrap: anywhere; }
+.msg + .msg { margin-top: 16px; }
+.soon { margin: 16px 0 0; font: 400 14px/20px var(--mono); color: var(--pale); font-variant-numeric: tabular-nums; }
+.soon:empty { display: none; }
+.actions { margin: 24px 0 0; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: 0;
+  border: 1px solid var(--ink); color: var(--ink); text-decoration: none; background: transparent;
+  font: 600 16px/24px var(--sans);
+  transition: background-color 300ms var(--ease), color 300ms var(--ease);
+}
+.btn:hover { background: var(--ink); color: var(--bp); }
+.btn:focus-visible { outline: 2px solid #FFE08A; outline-offset: 4px; }
+.btn svg { width: 16px; height: 16px; }
+.stamp {
+  display: inline-block; margin: 32px 0 8px 8px; padding: 4px 12px;
+  border: 2px solid var(--stamp); border-radius: 2px; color: var(--stamp); opacity: 0.9;
+  font: 600 20px/28px var(--mono); letter-spacing: 0.12em; text-transform: uppercase;
+  transform: rotate(-6deg); transform-origin: left center;
+}
+.tb { width: 100%; margin: 32px 0 0; border-collapse: collapse; font: 400 12px/16px var(--mono); color: var(--pale); }
+.tb th, .tb td { padding: 4px 8px; border: 1px solid var(--ink); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.tb th { width: 72px; font-weight: 400; color: var(--pale); }
+.tb td { color: var(--ink); }
+.tb time { font-variant-numeric: tabular-nums; }
+@media (min-width: 640px) {
+  body { padding: 48px 24px; }
+  main { padding: 48px 48px 32px; }
+  h1 { font-size: 48px; line-height: 48px; }
+  .numeral { font-size: 96px; line-height: 96px; }
+  .tb { width: 320px; margin-left: auto; }
+}
+@keyframes draw-a { from { clip-path: inset(0 0 0 100%); } to { clip-path: inset(0); } }
+@keyframes draw-b { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+{% endblock %}
+{% block body %}
+{% set words = {'paused': 'PAUSED', 'maintenance': 'UNDER REVISION', 'updating': 'UNDER REVISION', 'coming-soon': 'IN DESIGN', 'sleeping': 'ON HOLD', 'private': 'RESTRICTED', 'moved': 'SUPERSEDED', 'not-found': 'NOT FOUND', 'gone': 'VOID'} %}
+<main>
+  <p class="host">{{ fqdn }}</p>
+{% if numeral %}
+  <p class="numeral" aria-hidden="true">{{ numeral }}</p>
+{% endif %}
+  <h1>{{ title }}</h1>
+  <div class="dim" aria-hidden="true"><i class="a"></i><span>680</span><i class="b"></i></div>
+{% for p in paragraphs %}
+  <p class="msg">{{ p }}</p>
+{% endfor %}
+{% if until or wake %}
+  <p class="soon" id="soon" aria-live="polite">{{ soon_text }}</p>
+{% endif %}
+{% if forward %}
+  <p class="soon" id="fwd" aria-live="polite">Taking you there in {{ forward }} seconds.</p>
+{% endif %}
+{% if link_url %}
+  <p class="actions"><a class="btn" href="{{ link_url }}" rel="noopener">{{ link_text }}{{ arrow }}</a></p>
+{% endif %}
+  <div class="stamp" aria-hidden="true">{{ words.get(page_id, 'PAUSED') }}</div>
+  <table class="tb">
+    <tr><th scope="row">PROJECT</th><td>{{ fqdn }}</td></tr>
+    <tr><th scope="row">STATUS</th><td>HTTP {{ status }}</td></tr>
+    <tr><th scope="row">BACK</th><td>{% if until %}<time id="until" datetime="{{ until }}">{{ eta }}</time>{% elif eta %}{{ eta }}{% else %}TBD{% endif %}</td></tr>
+    <tr><th scope="row">DRAWN BY</th><td>ProxDeploy</td></tr>
+  </table>
+</main>
+{% endblock %}

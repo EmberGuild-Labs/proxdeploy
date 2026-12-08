@@ -220,7 +220,7 @@
     const p = Math.max(0, Math.min(100, pct || 0));
     return `<div class="track"><i class="${p >= 90 ? "crit" : p >= 75 ? "warn" : ""}" style="width:${p}%"></i></div>`;
   }
-  const STATUS = { online: "Online", paused: "Paused", error: "Error", deploying: "Deploying", updating: "Updating" };
+  const STATUS = { online: "Online", paused: "Paused", asleep: "Asleep", error: "Error", deploying: "Deploying", updating: "Updating" };
   const statusLabel = s => STATUS[s] || (s ? s[0].toUpperCase() + s.slice(1) : "Unknown");
   const badge = s => `<span class="badge s-${esc(s)}"><span class="dot"></span>${esc(statusLabel(s))}</span>`;
   const repoShort = url => String(url || "").replace(/^https?:\/\/(www\.)?github\.com\//, "").replace(/\.git$/, "");

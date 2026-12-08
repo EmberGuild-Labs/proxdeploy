@@ -1,0 +1,139 @@
+{#- Shared shell for every paused-page theme. A theme extends this file and
+    overrides `css` (its styles) and `body` (its markup), and may set
+    `scheme` (the color-scheme it supports: "light dark", "dark" or "light").
+    See README.md in this folder for the contract. -#}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="{% block scheme %}light dark{% endblock %}">
+<meta name="robots" content="noindex">
+<title>{{ title }} · {{ fqdn }}</title>
+{% if forward and live %}
+<meta http-equiv="refresh" content="{{ forward }};url={{ link_url }}">
+{% endif %}
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='{{ accent | replace('#', '%23') }}'/%3E%3C/svg%3E">
+<style>
+:root {
+  --accent: {{ accent }};
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --sans: "Geist", "Manrope", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; -webkit-font-smoothing: antialiased; }
+.wake-dots i { font-style: normal; animation: pd-dot 1.2s var(--ease) infinite both; }
+.wake-dots i:nth-child(2) { animation-delay: .2s; }
+.wake-dots i:nth-child(3) { animation-delay: .4s; }
+@keyframes pd-dot { 0%, 100% { opacity: 1; } 50% { opacity: .2; } }
+.wake-secs { font-variant-numeric: tabular-nums; opacity: .7; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+{% block css %}{% endblock %}
+{% if not animate %}
+*, *::before, *::after { animation: none !important; transition: none !important; }
+{% endif %}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition: none !important; }
+}
+</style>
+</head>
+<body class="page-{{ page_id }}">
+{% block body %}{% endblock %}
+{% if live and (until or forward or wake) %}
+<script>
+(function () {
+{% if until %}
+  var root = document.documentElement, t = document.getElementById("until"),
+      soon = document.getElementById("soon"), parts = document.querySelectorAll("[data-cd]");
+  var end = Date.parse({{ until | tojson }}), tries = 0, timer;
+{% if not eta_given %}
+  if (t) try {
+    t.textContent = new Intl.DateTimeFormat(undefined, {weekday: "short", day: "numeric", month: "short",
+      hour: "numeric", minute: "2-digit"}).format(new Date(end));
+  } catch (e) {}
+{% endif %}
+  function left(ms) {
+    var m = Math.ceil(ms / 60000), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60), r = m % 60;
+    if (d) return d + (d === 1 ? " day" : " days") + (h ? " " + h + " h" : "");
+    if (h) return h + " h" + (r ? " " + r + " min" : "");
+    return m + " min";
+  }
+  function pad(n) { return n < 10 ? "0" + n : "" + n; }
+  function tick() {
+    var ms = end - Date.now();
+    if (ms > 0) {
+      var s = Math.floor(ms / 1000), v = {d: Math.floor(s / 86400), h: Math.floor(s % 86400 / 3600),
+                                          m: Math.floor(s % 3600 / 60), s: s % 60};
+      for (var i = 0; i < parts.length; i++) {
+        var k = parts[i].getAttribute("data-cd");
+        parts[i].textContent = k === "d" ? v.d : pad(v[k]);
+      }
+      if (soon) soon.textContent = "That's in about " + left(ms) + ".";
+      return;
+    }
+    clearInterval(timer);
+    root.classList.add("is-due");
+    for (var j = 0; j < parts.length; j++) parts[j].textContent = parts[j].getAttribute("data-cd") === "d" ? "0" : "00";
+    if (soon) soon.textContent = "Should be back any moment. This page will reload by itself.";
+    if (tries++ < 20) setTimeout(function () { location.reload(); }, 15000 + Math.random() * 15000);
+  }
+  timer = setInterval(tick, parts.length ? 1000 : 30000); tick();
+{% endif %}
+{% if wake %}
+  // The site is asleep. Ask ProxDeploy to start it (a simple cross-origin
+  // POST: no reply is needed), show that something is happening, and open the
+  // site as soon as it answers. Screen readers hear each step once; the
+  // seconds counter is visual only.
+  var w = document.getElementById("soon"), polls = 0, started = Date.now(), clock;
+  function say(text, busy) {
+    if (!w) return;
+    w.textContent = text;
+    if (busy) {
+      var d = document.createElement("span"), c = document.createElement("span");
+      d.className = "wake-dots"; d.setAttribute("aria-hidden", "true");
+      d.innerHTML = "<i>.</i><i>.</i><i>.</i>";
+      c.className = "wake-secs"; c.setAttribute("aria-hidden", "true");
+      w.appendChild(d); w.appendChild(c);
+    }
+  }
+  say("Starting up", true);
+  clock = setInterval(function () {
+    var c = w && w.querySelector(".wake-secs");
+    if (c) c.textContent = " " + Math.round((Date.now() - started) / 1000) + " s";
+  }, 1000);
+  try {
+    fetch({{ wake_url | tojson }}, {method: "POST", mode: "no-cors", keepalive: true,
+      headers: {"Content-Type": "text/plain"}, body: {{ fqdn | tojson }}});
+  } catch (e) {}
+  function poll() {
+    setTimeout(function () {
+      fetch(location.href, {cache: "no-store"}).then(function (r) {
+        if (r.status < 500) {
+          clearInterval(clock); say("Ready. Opening the site.");
+          setTimeout(function () { location.reload(); }, 400);
+        } else next();
+      }).catch(next);
+    }, polls ? 2000 : 3000);
+  }
+  function next() {
+    if (++polls < 60) return poll();
+    clearInterval(clock);
+    say("This is taking longer than usual. Try reloading in a minute.");
+  }
+  poll();
+{% endif %}
+{% if forward %}
+  var f = document.getElementById("fwd"), n = {{ forward }};
+  var go = setInterval(function () {
+    n -= 1;
+    if (n <= 0) { clearInterval(go); if (f) f.textContent = "Taking you there now."; location.href = {{ link_url | tojson }}; return; }
+    if (f) f.textContent = "Taking you there in " + n + (n === 1 ? " second." : " seconds.");
+  }, 1000);
+{% endif %}
+})();
+</script>
+{% endif %}
+</body>
+</html>
