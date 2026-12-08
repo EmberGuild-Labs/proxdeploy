@@ -90,11 +90,11 @@ PAGES = {
     # after no visits (see app.py idle sleep), with the wake script.
     "waking": {
         "name": "Asleep (wakes on visit)",
-        "about": "Shown when a site falls asleep after no visits. Opening it wakes it.",
+        "about": "Shown while a site is asleep. Opening it wakes it, and the page opens the site once it's ready.",
         "status": 503,
         "accent": "#6366F1",
-        "title": "This site is asleep",
-        "message": "Nobody had visited for a while, so it went to sleep to save power.",
+        "title": "Getting things ready for you",
+        "message": "This site was asleep to save power. It's starting up now and opens by itself in a few seconds.",
         "hidden": True,
     },
     "not-found": {
@@ -292,7 +292,7 @@ def render(opts, fqdn, preview=False, wake_url=None):
         "live": not preview,
         "wake": bool(wake_url),
         "wake_url": wake_url,
-        "soon_text": ("It wakes up when you open it in a browser with JavaScript on."
+        "soon_text": ("If it doesn't open, turn on JavaScript and reload the page."
                       if wake_url else ""),
     }
     return page["status"], _ENV.get_template(f"{theme}.html").render(**ctx)

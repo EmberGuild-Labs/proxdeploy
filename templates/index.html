@@ -672,7 +672,9 @@ function siteMenu(k) {
   items.push(paused
     ? { label: "Resume", icon: "play", disabled: busyNow, run: () => doPause(k, false) }
     : { label: "Pause…", icon: "pause", disabled: busyNow, run: () => doPause(k, true) });
-  if (paused) items.push({ label: "Change paused page…", icon: "gear", disabled: busyNow, run: () => openPause(k) });
+  if (!paused && s.service_name && !s.redirect_to)
+    items.push({ label: "Sleep until visited", icon: "moon", disabled: busyNow, run: () => doSleep(k) });
+  if (paused) items.push({ label: s.idle_slept ? "Show a paused page instead…" : "Change paused page…", icon: "gear", disabled: busyNow, run: () => openPause(k) });
   items.push("-");
   items.push({ label: "Open site", icon: "external", run: () => window.open(`https://${fqdnOf(k)}`, "_blank", "noopener") });
   if (!s.redirect_to) items.push({ label: "Logs", icon: "logs", run: () => openLogs(k) });
@@ -692,6 +694,11 @@ async function doRestart(k) {
   toast(`Restarting ${fqdnOf(k)}…`);
   report(await api("api/restart", { subdomain: k }));
   pollResources();
+}
+async function doSleep(k) {
+  toast(`Putting ${fqdnOf(k)} to sleep…`);
+  report(await api("api/sleep", { subdomain: k }));
+  pollStatus(); pollResources();
 }
 async function doPause(k, pause) {
   if (pause) return openPause(k);
@@ -1039,6 +1046,7 @@ function renderSite(first) {
         ${redirect ? "" : `<button class="btn" data-sact="update" data-busy="Updating">${icon("update")}Update</button>
         <button class="btn" data-sact="restart" data-busy="Restarting">${icon("restart")}Restart</button>`}
         <button class="btn" data-sact="pause" id="s-pause"></button>
+        ${s.service_name && !redirect ? `<button class="btn" data-sact="sleep" id="s-sleep" data-busy="Sleeping" ${paused ? "hidden" : ""}>${icon("moon")}Sleep now</button>` : ""}
         ${paused ? `<button class="btn" data-sact="pagepick">Change page</button>` : ""}
         ${redirect ? `<button class="btn" data-sact="open">${icon("external")}Open</button>` : `<button class="btn" data-sact="logs">${icon("logs")}Logs</button>`}
       </div>
@@ -1150,6 +1158,8 @@ function renderSite(first) {
   }
   const pb = $("#s-pause");
   if (pb && !pb.disabled) pb.innerHTML = paused ? `${icon("play")}Resume` : `${icon("pause")}Pause`;
+  const sb = $("#s-sleep");
+  if (sb && !sb.querySelector(".spin")) sb.hidden = paused;
   $$("#s-body [data-sact=update], #s-body [data-sact=restart]").forEach(b => { if (!b.querySelector(".spin")) b.disabled = busyNow || (b.dataset.sact === "restart" && paused); });
 
   const up = fmtUptime(r.uptime_s);
@@ -1219,6 +1229,7 @@ function wireSite(k) {
       if (a === "update") await busy(b, () => doUpdate(k));
       else if (a === "restart") await busy(b, () => doRestart(k));
       else if (a === "pause") await busy(b, () => doPause(k, s.status !== "paused"));
+      else if (a === "sleep") await busy(b, () => doSleep(k));
       else if (a === "pagepick") openPause(k);
       else if (a === "logs") openLogs(k);
       else if (a === "open") window.open(`https://${fqdnOf(k)}`, "_blank", "noopener");

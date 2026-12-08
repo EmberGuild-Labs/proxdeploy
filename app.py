@@ -1686,9 +1686,7 @@ def check_idle_sites(now=None):
             continue
         if not public_url():
             continue          # nothing could wake it: stay up
-        theme = (svc.get("pause_page") or {}).get("theme")
-        log(key, f"No visits for {days} day{'s' if days != 1 else ''} — going to sleep until someone opens it.")
-        res = do_pause({"subdomain": key, "page": IDLE_PAGE, **({"theme": theme} if theme else {})}, idle=True)
+        res = sleep_site(key, svc, f"No visits for {days} day{'s' if days != 1 else ''} — going to sleep until someone opens it.")
         if not res.get("ok"):
             log(key, f"Could not go to sleep: {res.get('error')}", "ERROR")
             update_service(key, last_visit=now)   # try again after another full period
@@ -1730,6 +1728,39 @@ def public_wake():
     return resp, 202
 
 _wake_lock = threading.Lock()
+
+def sleep_site(key, svc, reason):
+    """Put a site to sleep now: paused with the waking page, woken by the next
+    visitor. Returns the do_pause result."""
+    theme = (svc.get("pause_page") or {}).get("theme")
+    log(key, reason)
+    return do_pause({"subdomain": key, "page": IDLE_PAGE, **({"theme": theme} if theme else {})}, idle=True)
+
+@app.route("/api/sleep", methods=["POST"])
+@login_required
+def sleep_now():
+    """Put a site to sleep right away, without waiting for idle sleep. Works
+    whether or not idle sleep is on; the next visitor wakes it."""
+    data = request.json or {}
+    subdomain, svc, err = get_service_or_error(data)
+    if err:
+        return err
+    if svc.get("redirect_to"):
+        return jsonify({"ok": False, "error": "A redirect has nothing to put to sleep."})
+    if not svc.get("service_name"):
+        return jsonify({"ok": False, "error": f"{subdomain} has no app service to stop, so sleeping saves nothing."})
+    if svc.get("status") == "paused":
+        return jsonify({"ok": False, "error": f"{subdomain} is already "
+                        f"{'asleep' if svc.get('idle_slept') else 'paused'}."})
+    if svc.get("status") != "online":
+        return jsonify({"ok": False, "error": f"{subdomain} is busy ({svc.get('status')}). Try again when it's online."})
+    if not public_url():
+        return jsonify({"ok": False, "error": "ProxDeploy doesn't know its public address yet, so a sleeping "
+                        "site couldn't wake. Set PUBLIC_URL in .env (e.g. https://deploy.example.com/)."})
+    res = sleep_site(subdomain, svc, "Put to sleep by hand — the next visitor wakes it.")
+    if res.get("ok"):
+        res["message"] = f"{subdomain} is asleep. It wakes up when someone opens it."
+    return jsonify(res)
 
 @app.route("/api/idle", methods=["POST"])
 @login_required

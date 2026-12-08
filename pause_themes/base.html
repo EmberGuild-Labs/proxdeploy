@@ -24,6 +24,11 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; -webkit-font-smoothing: antialiased; }
+.wake-dots i { font-style: normal; animation: pd-dot 1.2s var(--ease) infinite both; }
+.wake-dots i:nth-child(2) { animation-delay: .2s; }
+.wake-dots i:nth-child(3) { animation-delay: .4s; }
+@keyframes pd-dot { 0%, 100% { opacity: 1; } 50% { opacity: .2; } }
+.wake-secs { font-variant-numeric: tabular-nums; opacity: .7; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 {% block css %}{% endblock %}
 {% if not animate %}
@@ -77,23 +82,47 @@ body { margin: 0; -webkit-font-smoothing: antialiased; }
   timer = setInterval(tick, parts.length ? 1000 : 30000); tick();
 {% endif %}
 {% if wake %}
-  // The site fell asleep when idle. Ask ProxDeploy to start it (a simple
-  // cross-origin POST: no reply is needed), then reload once it answers.
-  var w = document.getElementById("soon"), polls = 0;
-  if (w) w.textContent = "Waking it up. This takes a few seconds.";
+  // The site is asleep. Ask ProxDeploy to start it (a simple cross-origin
+  // POST: no reply is needed), show that something is happening, and open the
+  // site as soon as it answers. Screen readers hear each step once; the
+  // seconds counter is visual only.
+  var w = document.getElementById("soon"), polls = 0, started = Date.now(), clock;
+  function say(text, busy) {
+    if (!w) return;
+    w.textContent = text;
+    if (busy) {
+      var d = document.createElement("span"), c = document.createElement("span");
+      d.className = "wake-dots"; d.setAttribute("aria-hidden", "true");
+      d.innerHTML = "<i>.</i><i>.</i><i>.</i>";
+      c.className = "wake-secs"; c.setAttribute("aria-hidden", "true");
+      w.appendChild(d); w.appendChild(c);
+    }
+  }
+  say("Starting up", true);
+  clock = setInterval(function () {
+    var c = w && w.querySelector(".wake-secs");
+    if (c) c.textContent = " " + Math.round((Date.now() - started) / 1000) + " s";
+  }, 1000);
   try {
     fetch({{ wake_url | tojson }}, {method: "POST", mode: "no-cors", keepalive: true,
       headers: {"Content-Type": "text/plain"}, body: {{ fqdn | tojson }}});
   } catch (e) {}
-  (function poll() {
+  function poll() {
     setTimeout(function () {
       fetch(location.href, {cache: "no-store"}).then(function (r) {
-        if (r.status < 500) { location.reload(); return; }
-        if (++polls < 40) poll();
-        else if (w) w.textContent = "It's taking longer than usual. Try again in a minute.";
-      }).catch(function () { if (++polls < 40) poll(); });
-    }, 3000);
-  })();
+        if (r.status < 500) {
+          clearInterval(clock); say("Ready. Opening the site.");
+          setTimeout(function () { location.reload(); }, 400);
+        } else next();
+      }).catch(next);
+    }, polls ? 2000 : 3000);
+  }
+  function next() {
+    if (++polls < 60) return poll();
+    clearInterval(clock);
+    say("This is taking longer than usual. Try reloading in a minute.");
+  }
+  poll();
 {% endif %}
 {% if forward %}
   var f = document.getElementById("fwd"), n = {{ forward }};
