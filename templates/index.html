@@ -223,6 +223,11 @@
             <label for="p-link-text">Button text</label>
             <input class="input" id="p-link-text" maxlength="40" autocomplete="off">
           </div>
+          <div class="field">
+            <label for="p-until">Resume automatically <span class="help" style="display:inline">(optional)</span></label>
+            <input class="input" id="p-until" type="datetime-local" step="60">
+            <p class="help" id="p-until-help">Leave empty to resume by hand. Visitors see a countdown in their own time, and the page reloads by itself when the site is back.</p>
+          </div>
         </div>
         <div class="field">
           <span class="label" id="p-preview-label">Preview</span>
@@ -548,6 +553,8 @@ function rowHTML(k) {
     if (r.disk_mb != null) bits.push(`<span>Disk <b>${fmtMB(r.disk_mb)}</b></span>`);
     const up = fmtUptime(r.uptime_s); if (up) bits.push(`<span>Up <b>${up}</b></span>`);
     if (s.service_name && r.unit_active === false && !paused) bits.unshift(`<span class="warn">App stopped</span>`);
+    const back = paused && s.pause_page && s.pause_page.until ? fmtBackAt(s.pause_page.until) : "";
+    if (back) bits.unshift(`<span>Resumes <b>${esc(back)}</b></span>`);
     const hp = healthProblem(k); if (hp) bits.unshift(`<span class="warn">${esc(hp)}</span>`);
     const exts = Object.keys(s.extensions || {});
     if (exts.length) bits.push(`<span>${exts.map(p => "/" + esc(p)).join(" ")}</span>`);
@@ -682,6 +689,17 @@ async function doPause(k, pause) {
 }
 
 // ── Pause sheet: pick a page from the library, edit its wording, preview ──
+// Back-at times travel as UTC ISO strings; the form field is local time.
+const pad2 = n => String(n).padStart(2, "0");
+const toLocalInput = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+function fmtBackAt(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+}
 let PAGES = null, pauseKey = null, previewTimer = null, previewSeq = 0;
 const P_FIELDS = { title: "#p-title", message: "#p-message", eta: "#p-eta", link_url: "#p-link", link_text: "#p-link-text" };
 const pageInfo = id => (PAGES || []).find(p => p.id === id) || (PAGES || [])[0];
@@ -708,6 +726,9 @@ async function openPause(k) {
     : "";
   $("#p-page").value = pageInfo(saved.page)?.id || PAGES[0].id;
   for (const [key, sel] of Object.entries(P_FIELDS)) $(sel).value = saved[key] || "";
+  const until = saved.until ? new Date(saved.until) : null;
+  $("#p-until").value = until && until > new Date() ? toLocalInput(until) : "";
+  $("#p-until").min = toLocalInput(new Date(Date.now() + 60000));
   syncPauseDefaults();
   openDialog($("#pause-sheet"));
   $("#p-page").focus();
@@ -719,12 +740,15 @@ function pauseBody() {
     const v = $(sel).value.trim();
     if (v && !(key === "link_text" && !$("#p-link").value.trim())) body[key] = v;
   }
+  const until = $("#p-until").value ? new Date($("#p-until").value) : null;
+  if (until && !isNaN(until)) body.until = until.toISOString();
   return body;
 }
 
 function syncPauseDefaults() {
   const p = pageInfo($("#p-page").value);
   $("#p-about").textContent = `${p.about} Visitors get HTTP ${p.status}.`;
+  $("#p-link").required = !!p.needs_link;
   $("#p-title").placeholder = p.title;
   $("#p-message").placeholder = p.message;
   $("#p-link-text").placeholder = p.link_text || "Continue";
@@ -740,7 +764,9 @@ function schedulePreview() {
     if (seq !== previewSeq) return;            // a newer edit already asked
     if (!r.ok) { $("#p-status").textContent = r.error; return; }
     $("#p-preview").srcdoc = r.html;
-    $("#p-status").textContent = `Visitors get HTTP ${r.status}${r.status === 503 ? " with Retry-After, so search engines come back later" : r.status === 404 ? " (not found)" : " (gone for good)"}.`;
+    const why = { 503: " with Retry-After, so search engines come back later", 404: " (not found)",
+                  403: " (forbidden)", 410: " (gone for good)" }[r.status] || "";
+    $("#p-status").textContent = `Visitors get HTTP ${r.status}${why}.`;
   }, 250);
 }
 

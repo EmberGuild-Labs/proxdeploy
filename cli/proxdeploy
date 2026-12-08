@@ -35,12 +35,16 @@ Usage:
   proxdeploy setup                               (re)configure SSH credentials and API key
 
 Choosing the paused page:
-  --page <id>          paused (default), maintenance, coming-soon, not-found, gone
+  --page <id>          paused (default), maintenance, coming-soon, updating, sleeping,
+                       private, moved, not-found, gone   (proxdeploy pages lists them)
   --title "<text>"     headline              --message "<text>"   body (blank line = new paragraph)
   --eta "<text>"       "Expected back" note  --link <url> [--link-text "<text>"]   one button
+  --until <when>       resume by itself then, with a countdown on the page:
+                       45m, 2h, 18:00, "tomorrow 9:00", "2026-12-24 18:00" (your time zone); none clears
 
-  proxdeploy pause blog --page maintenance --eta "Monday morning"
-  proxdeploy pause shop --page gone --link https://newshop.example.org
+  proxdeploy pause blog --page maintenance --until 2h
+  proxdeploy pause shop --page moved --link https://newshop.example.org
+  proxdeploy pause blog --until none        (on a paused site: change only what you pass)
   Running pause again on a paused site changes its page; resume brings the site back.
 
 Deploying to a second domain:
@@ -451,7 +455,36 @@ def cmd_service(args, cfg):
 
 
 PAGE_FLAGS = {"--page": "page", "--title": "title", "--message": "message",
-              "--eta": "eta", "--link": "link_url", "--link-text": "link_text"}
+              "--eta": "eta", "--link": "link_url", "--link-text": "link_text",
+              "--until": "until"}
+
+
+def parse_until(text):
+    """--until in your own time zone: 45m, 2h, 1d, 2h30m, 18:00 (the next one),
+    tomorrow 9:00, 2026-12-24 18:00, or a full ISO time. none/off clears it.
+    Returns an ISO string with the time zone, which the server checks."""
+    import re
+    from datetime import datetime, timedelta
+    t = text.strip().lower()
+    if t in ("none", "off", "never", "clear"):
+        return ""
+    now = datetime.now().astimezone()
+    m = re.fullmatch(r"(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m(?:in)?)?", t)
+    if m and any(m.groups()):
+        d, h, mi = (int(x or 0) for x in m.groups())
+        return (now + timedelta(days=d, hours=h, minutes=mi)).replace(microsecond=0).isoformat()
+    m = re.fullmatch(r"(tomorrow\s+)?(\d{1,2}):(\d{2})", t)
+    if m:
+        when = now.replace(hour=int(m.group(2)), minute=int(m.group(3)), second=0, microsecond=0)
+        if m.group(1) or when <= now:
+            when += timedelta(days=1)
+        return when.isoformat()
+    try:
+        when = datetime.fromisoformat(text.strip().replace(" ", "T", 1) if " " in text.strip() else text.strip())
+    except ValueError:
+        print(f"Can't read --until {text!r}. Try 45m, 2h, 18:00, 'tomorrow 9:00' or '2026-12-24 18:00'.")
+        sys.exit(1)
+    return (when if when.tzinfo else when.astimezone()).isoformat()
 
 
 def parse_page_flags(args):
@@ -469,6 +502,8 @@ def parse_page_flags(args):
             else:
                 print(f"{flag} needs a value.")
                 sys.exit(1)
+            if flag == "--until":
+                opts["until"] = parse_until(opts["until"])
         elif a.startswith("--"):
             print(f"Unknown option {a}. Page options: {', '.join(PAGE_FLAGS)}")
             sys.exit(1)
@@ -482,7 +517,7 @@ def cmd_pause(args, cfg):
     pos, opts = parse_page_flags(args)
     if not pos:
         print("Usage: proxdeploy pause <site> [--page id] [--title ...] [--message ...] "
-              "[--eta ...] [--link url] [--link-text ...]")
+              "[--eta ...] [--link url] [--link-text ...] [--until 2h|18:00|none]")
         sys.exit(1)
     result = ssh_api(cfg, "POST", "/api/pause", {"subdomain": pos[0], **opts})
     if result.get("ok"):

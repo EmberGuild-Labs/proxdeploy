@@ -7,7 +7,7 @@ import threading
 import time
 import requests
 import bcrypt
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from functools import wraps
@@ -818,14 +818,17 @@ def write_site_config(key, svc):
 def pause_page_path(key):
     return os.path.join(PAUSE_DIR, f"{key}.html")
 
-def paused_vhost(fqdn, status, page_path):
+def paused_vhost(fqdn, status, page_path, direct_port=None):
     """nginx config for a paused site: every request gets `status` and the page.
 
     The page is a file (not an inline `return` string), so nothing a user types
-    into the page can reach nginx's config syntax."""
+    into the page can reach nginx's config syntax. direct_port: the site's tunnel
+    rule skips nginx and goes straight to the app on this port, so nginx also
+    answers there while the (stopped) app isn't using it."""
     retry = "\n        add_header Retry-After 3600 always;" if status == 503 else ""
+    direct = f"\n    listen 127.0.0.1:{int(direct_port)};" if direct_port else ""
     return f"""server {{
-    listen 80;
+    listen 80;{direct}
     server_name {fqdn};
 
     error_page {status} /__proxdeploy_paused.html;
@@ -844,7 +847,24 @@ def paused_vhost(fqdn, status, page_path):
 }}
 """
 
-def write_paused_config(key, fqdn, opts=None):
+def direct_tunnel_port(fqdn):
+    """The local port a cloudflared ingress rule sends this exact hostname to,
+    when that rule skips nginx (anything but port 80). Reads every tunnel
+    config on this machine. None for sites that go through nginx."""
+    paths = {TUNNEL_CONFIG} | {str(p) for p in Path("/etc").glob("cloudflared*/config.yml")}
+    rule = re.compile(r'^\s*-\s*hostname:\s*["\']?([^"\'\s]+)["\']?\s*\n\s*service:\s*["\']?'
+                      r'https?://(?:localhost|127\.0\.0\.1)(?::(\d+))?', re.M)
+    for path in sorted(paths):
+        try:
+            text = Path(path).read_text()
+        except OSError:
+            continue
+        for host, port in rule.findall(text):
+            if host.lower() == fqdn.lower() and port and port != "80":
+                return int(port)
+    return None
+
+def write_paused_config(key, fqdn, opts=None, direct_port=None):
     """Swap the site's nginx config for its paused page (see pausepages.py)."""
     status, html = pausepages.render(opts, fqdn)
     try:
@@ -860,7 +880,7 @@ def write_paused_config(key, fqdn, opts=None):
                       f"sudo install -d -o $USER -m 755 {PAUSE_DIR}")
     cfg_path = f"{NGINX_SITES}/{key}"
     with open(cfg_path, "w") as f:
-        f.write(paused_vhost(fqdn, status, path))
+        f.write(paused_vhost(fqdn, status, path, direct_port))
     link = f"{NGINX_ENABLED}/{key}"
     if not os.path.lexists(link):
         os.symlink(cfg_path, link)
@@ -1299,21 +1319,88 @@ def delete():
     return jsonify({"ok": True, "message": f"{subdomain} removed."})
 
 # ── Pause / Resume ────────────────────────────────────────────────────────────
+def site_units(svc):
+    """The site's own systemd unit plus its extensions' units."""
+    units = [svc.get("service_name") or ""]
+    units += [ext.get("service_name") or "" for ext in (svc.get("extensions") or {}).values()]
+    return [u for u in units if u]
+
+def unit_enabled(unit):
+    if not valid_unit(unit):
+        return False
+    if not unit.endswith(".service"):
+        unit += ".service"
+    try:
+        out = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() == "enabled"
+    except Exception:
+        return False
+
+def stop_units_for_pause(svc, name):
+    """Stop the site's apps, and switch off the ones that start at boot, so a
+    reboot can't bring a paused app back. Returns the units it switched off,
+    to switch back on at resume."""
+    disabled = []
+    for unit in site_units(svc):
+        systemctl_unit("stop", unit, name)
+        if unit_enabled(unit) and systemctl_unit("disable", unit, name):
+            disabled.append(unit)
+    return disabled
+
+def start_units_after_pause(svc, name):
+    """Undo stop_units_for_pause. Returns False if the main app failed to start."""
+    for unit in svc.get("pause_disabled_units") or []:
+        systemctl_unit("enable", unit, name)
+    ok = True
+    for i, unit in enumerate(site_units(svc)):
+        started = systemctl_unit("start", unit, name)
+        if i == 0 and svc.get("service_name"):
+            ok = started
+    return ok
+
+def pause_message(subdomain, already, page_name, node=None, opts=None, direct=None, note=""):
+    where = f" on {node}" if node else ""
+    msg = f"{subdomain} {'page updated' if already else 'paused'}{where} ({page_name})."
+    until = pausepages.until_of(opts)
+    if until:
+        msg += f" Resumes by itself at {until.strftime('%Y-%m-%d %H:%M UTC')}."
+    if direct:
+        msg += (f" Its tunnel goes straight to port {direct}, so nginx now answers on that port"
+                " while the site is paused.")
+    return msg + note
+
+def check_direct_answer(port, fqdn, status):
+    """After a reload, make sure nginx really took over the app's port."""
+    try:
+        r = requests.get(f"http://127.0.0.1:{port}/", headers={"Host": fqdn}, timeout=5, allow_redirects=False)
+        return r.status_code == status
+    except requests.RequestException:
+        return False
+
 @app.route("/api/pause", methods=["POST"])
 @login_required
 def pause():
     """Pause a site, or change the page of a site that is already paused.
 
     Optional body keys choose the page (see pausepages.py): page, title,
-    message, eta, link_url, link_text. Without them the default page is used,
-    or, for an already paused site, nothing is changed."""
+    message, eta, link_url, link_text, until. Without them the default page is
+    used, or, for an already paused site, nothing is changed. For an already
+    paused site, a request without `page` changes only the keys it sends (so
+    `until` alone moves the back-at time; an empty `until` clears it)."""
     data = request.json or {}
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
     already = svc.get("status") == "paused"
-    if already and not pausepages.has_page_options(data):
+    if already and not pausepages.has_page_options(data) and "until" not in data:
         return jsonify({"ok": False, "error": f"{subdomain} is already paused. Pass page options to change its page."})
+    if already and not data.get("page"):
+        merged = dict(svc.get("pause_page") or {})
+        if "until" not in data and pausepages.until_of(merged) and \
+                pausepages.until_of(merged) <= datetime.now(timezone.utc):
+            merged.pop("until")      # a back-at time that already passed
+        merged.update({k: data[k] for k in pausepages.OPTION_KEYS if k in data})
+        data = merged
     opts, perr = pausepages.clean_options(data)
     if perr:
         return jsonify({"ok": False, "error": perr})
@@ -1331,35 +1418,37 @@ def pause():
             log(subdomain, f"Node '{node}' could not pause the site: {res}", "ERROR")
             return jsonify({"ok": False, "error": res})
         update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts)
-        note = "" if isinstance(res, dict) and res.get("page") else \
+        res = res if isinstance(res, dict) else {}
+        note = "" if res.get("page") else \
                f" Node '{node}' runs an older agent, so it shows its standard paused page."
+        if res.get("warning"):
+            note += " " + res["warning"]
         log(subdomain, f"Paused page set: {page_name}." + note)
-        return jsonify({"ok": True, "message": f"{subdomain} {'page updated' if already else 'paused'} on {node} ({page_name}).{note}"})
+        return jsonify({"ok": True, "message": pause_message(subdomain, already, page_name, node, opts,
+                                                             res.get("direct_port"), note)})
 
-    # Stop the app process first (frees RAM/CPU) — extensions' apps too
-    unit = svc.get("service_name") or ""
+    direct = direct_tunnel_port(fqdn)
+    disabled = list(svc.get("pause_disabled_units") or []) if already else []
     if not already:
-        if unit:
-            systemctl_unit("stop", unit, subdomain)
-        for ext in (svc.get("extensions") or {}).values():
-            if ext.get("service_name"):
-                systemctl_unit("stop", ext["service_name"], subdomain)
+        # Stop the apps first: frees RAM/CPU, and frees the port for nginx when
+        # the tunnel goes straight to the app.
+        disabled = stop_units_for_pause(svc, subdomain)
 
     def roll_back():
         try:
             if already:      # put the previous page back
-                write_paused_config(subdomain, fqdn, svc.get("pause_page"))
+                write_paused_config(subdomain, fqdn, svc.get("pause_page"), direct)
             else:
                 write_site_config(subdomain, svc)
                 remove_pause_page(subdomain)
             reload_nginx(subdomain)
-            if unit and not already:
-                systemctl_unit("start", unit, subdomain)
+            if not already:
+                start_units_after_pause(dict(svc, pause_disabled_units=disabled), subdomain)
         except Exception as e:
             log(subdomain, f"Rollback failed: {e}", "ERROR")
 
     try:
-        write_paused_config(subdomain, fqdn, opts)
+        write_paused_config(subdomain, fqdn, opts, direct)
     except Exception as e:
         log(subdomain, f"Failed to write paused config: {e}", "ERROR")
         roll_back()
@@ -1371,9 +1460,15 @@ def pause():
         roll_back()
         return jsonify({"ok": False, "error": "Nginx reload failed — pause rolled back."})
 
-    update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts)
+    note = ""
+    if direct and not check_direct_answer(direct, fqdn, pausepages.status_of(opts)):
+        note = (f" Nginx could not take over port {direct} (is something else still using it?),"
+                " so visitors may see Cloudflare's error page instead.")
+        log(subdomain, note.strip(), "WARN")
+    update_service(subdomain, status="paused", paused_at=paused_at, pause_page=opts,
+                   pause_disabled_units=disabled, pause_direct_port=direct)
     log(subdomain, f"Paused page set: {page_name} — visitors now see it.")
-    return jsonify({"ok": True, "message": f"{subdomain} {'page updated' if already else 'paused'} ({page_name})."})
+    return jsonify({"ok": True, "message": pause_message(subdomain, already, page_name, None, opts, direct, note)})
 
 @app.route("/api/pause/pages")
 @login_required
@@ -1392,8 +1487,53 @@ def pause_preview():
     key = (data.get("subdomain") or "").strip().lower()
     svc = load_config().get("services", {}).get(key) if valid_subdomain(key) else None
     fqdn = svc_fqdn(key, svc) if svc else "example.com"
-    status, html = pausepages.render(opts, fqdn, animate=False)
+    status, html = pausepages.render(opts, fqdn, preview=True)
     return jsonify({"ok": True, "status": status, "html": html})
+
+def resume_site(subdomain):
+    """Resume a paused site. Returns (ok, message). Used by the API and by the
+    back-at timer."""
+    svc = load_config().get("services", {}).get(subdomain)
+    if not svc:
+        return False, f"{subdomain} doesn't exist."
+    if svc.get("status") != "paused":
+        return False, f"{subdomain} is not paused."
+
+    log(subdomain, f"Resuming {svc_fqdn(subdomain, svc)}")
+    cleared = dict(status="online", paused_at=None, pause_page=None,
+                   pause_disabled_units=None, pause_direct_port=None)
+
+    node = svc_node(svc)
+    if is_remote(node):
+        ok, res = node_api(node, "POST", "/agent/resume", {"key": subdomain})
+        if not ok:
+            log(subdomain, f"Node '{node}' could not resume the site: {res}", "ERROR")
+            return False, res
+        update_service(subdomain, **cleared)
+        log(subdomain, "Site resumed.")
+        return True, f"{subdomain} resumed on {node}."
+
+    # Restore the real nginx config (including any path extensions)
+    try:
+        write_site_config(subdomain, svc)
+    except Exception as e:
+        log(subdomain, f"Failed to restore Nginx config: {e}", "ERROR")
+        return False, "Could not restore Nginx config — check logs."
+
+    # Reload first: if nginx was answering on the app's own port (tunnel-direct
+    # sites), the app can only start once nginx lets go of it.
+    ok, _ = reload_nginx(subdomain)
+    unit_ok = start_units_after_pause(svc, subdomain)
+    if not ok:
+        log(subdomain, "Nginx reload failed on resume.", "ERROR")
+        return False, "Nginx reload failed — check logs."
+
+    remove_pause_page(subdomain)
+    update_service(subdomain, **cleared)
+    log(subdomain, "Site resumed.")
+    if not unit_ok:
+        return True, f"{subdomain} resumed, but its app service failed to start — check logs."
+    return True, f"{subdomain} resumed."
 
 @app.route("/api/resume", methods=["POST"])
 @login_required
@@ -1401,48 +1541,42 @@ def resume():
     subdomain, svc, err = get_service_or_error(request.json)
     if err:
         return err
-    if svc.get("status") != "paused":
-        return jsonify({"ok": False, "error": f"{subdomain} is not paused."})
+    ok, msg = resume_site(subdomain)
+    return jsonify({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
 
-    log(subdomain, f"Resuming {svc_fqdn(subdomain, svc)}")
+# ── Back-at timer ─────────────────────────────────────────────────────────────
+_retry_after = {}   # site -> monotonic time before which a failed resume isn't retried
 
-    node = svc_node(svc)
-    if is_remote(node):
-        ok, res = node_api(node, "POST", "/agent/resume", {"key": subdomain})
-        if not ok:
-            log(subdomain, f"Node '{node}' could not resume the site: {res}", "ERROR")
-            return jsonify({"ok": False, "error": res})
-        update_service(subdomain, status="online", paused_at=None)
-        log(subdomain, "Site resumed.")
-        return jsonify({"ok": True, "message": f"{subdomain} resumed on {node}."})
+def resume_due_sites(now=None):
+    """Resume every paused site whose back-at time has passed."""
+    now = now or datetime.now(timezone.utc)
+    for key, svc in list(load_config().get("services", {}).items()):
+        if svc.get("status") != "paused":
+            continue
+        until = pausepages.until_of(svc.get("pause_page"))
+        if not until or until > now or _retry_after.get(key, 0) > time.monotonic():
+            continue
+        log(key, f"Back-at time {until.strftime('%Y-%m-%d %H:%M UTC')} reached — resuming.")
+        try:
+            ok, msg = resume_site(key)
+        except Exception as e:
+            ok, msg = False, str(e)
+        if ok:
+            _retry_after.pop(key, None)
+        else:
+            _retry_after[key] = time.monotonic() + 300
+            log(key, f"Timed resume failed, retrying in 5 minutes: {msg}", "ERROR")
 
-    # Restore the real nginx config (including any path extensions)
-    try:
-        write_site_config(subdomain, svc)
-    except Exception as e:
-        log(subdomain, f"Failed to restore Nginx config: {e}", "ERROR")
-        return jsonify({"ok": False, "error": "Could not restore Nginx config — check logs."})
+def _resume_timer_loop():
+    while True:
+        try:
+            resume_due_sites()
+        except Exception as e:
+            print(f"resume timer: {e}", flush=True)
+        time.sleep(20)
 
-    # Start the app process back up — extensions' apps too
-    unit = svc.get("service_name") or ""
-    unit_ok = True
-    if unit:
-        unit_ok = systemctl_unit("start", unit, subdomain)
-    for ext in (svc.get("extensions") or {}).values():
-        if ext.get("service_name"):
-            systemctl_unit("start", ext["service_name"], subdomain)
-
-    ok, _ = reload_nginx(subdomain)
-    if not ok:
-        log(subdomain, "Nginx reload failed on resume.", "ERROR")
-        return jsonify({"ok": False, "error": "Nginx reload failed — check logs."})
-
-    remove_pause_page(subdomain)
-    update_service(subdomain, status="online", paused_at=None)
-    log(subdomain, "Site resumed.")
-    if not unit_ok:
-        return jsonify({"ok": True, "message": f"{subdomain} resumed, but its app service failed to start — check logs."})
-    return jsonify({"ok": True, "message": f"{subdomain} resumed."})
+def start_resume_timer():
+    threading.Thread(target=_resume_timer_loop, name="resume-timer", daemon=True).start()
 
 # ── Edit metadata (project group / systemd service name) ─────────────────────
 @app.route("/api/edit", methods=["POST"])
@@ -2399,6 +2533,7 @@ if __name__ == "__main__":
     os.makedirs(SERVICES_DIR, exist_ok=True)
     cleanup_stale_statuses()
     start_monitor()
+    start_resume_timer()
     # Loopback by default: cloudflared and nginx both reach the dashboard on
     # localhost, and nothing else on the LAN needs to. setup.sh writes PORT.
     app.run(host=os.environ.get("BIND", "127.0.0.1"),
