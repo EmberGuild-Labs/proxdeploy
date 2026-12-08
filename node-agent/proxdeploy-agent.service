@@ -1,0 +1,16 @@
+[Unit]
+Description=ProxDeploy agent — ProxDeploy worker node
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=NODE_USER
+WorkingDirectory=NODE_HOME/proxdeploy-agent
+EnvironmentFile=NODE_HOME/proxdeploy-agent/.env
+ExecStart=NODE_HOME/proxdeploy-agent/venv/bin/python agent.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

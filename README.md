@@ -103,6 +103,11 @@ only need to do the things that can't be done from the Pi:
    **All zones from an account**, so you never have to edit the token when you
    add a domain later. Copy the token; setup asks for it.
 
+   Optional, for [Cloudflare caching](#cloudflare-caching-for-static-sites): also
+   add **Zone → Cache Rules → Edit** and **Zone → Cache Purge → Purge** to the
+   same token. Without them everything else works and static sites are simply
+   served from your Pi every time.
+
 If you deploy private GitHub repos, you'll also want a GitHub token with read
 access to them. Setup asks for that too, but it's optional.
 
@@ -244,6 +249,8 @@ proxdeploy pages preview <page> [options]      open a page in your browser witho
 proxdeploy resume  <site>                      bring a paused site back
 proxdeploy idle    <site> <days|off>           sleep when idle (1, 3, 7, 14 or 30 days; off by default)
 proxdeploy sleep   <site>                      sleep now; the next visitor wakes it
+proxdeploy cache                               re-apply the Cloudflare cache rules for static sites
+proxdeploy import [hostname]                   list older sites this Pi serves, or add one
 proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on
 proxdeploy delete  <site>                      remove site, nginx config, DNS record
 proxdeploy logs    <site> [--errors]           last 200 log lines
@@ -415,8 +422,8 @@ switch-off and tunnel-direct sites.
 (**Sleep when idle**) or with the CLI:
 
 ```bash
-proxdeploy idle robotspy 7      # sleep after 7 days without visits (1, 3, 7, 14 or 30)
-proxdeploy idle robotspy off
+proxdeploy idle mysite 7      # sleep after 7 days without visits (1, 3, 7, 14 or 30)
+proxdeploy idle mysite off
 ```
 
 When nobody has opened the site for that long, ProxDeploy pauses it the normal way
@@ -518,6 +525,47 @@ and DNS records:
   becomes `example.com/blog/`.
 - **Path extension → site** — `POST /api/convert/detach`. The reverse.
 
+### Cloudflare caching for static sites
+
+Static sites send `Cache-Control: public, max-age=0, s-maxage=600,
+stale-while-revalidate=60, stale-if-error=86400`. Browsers always check for a new
+copy, while Cloudflare's edge keeps one for 10 minutes, and keeps serving the last
+good copy for up to a day if your Pi is offline.
+
+Cloudflare doesn't cache HTML unless a rule tells it to, so ProxDeploy keeps one
+cache rule per zone (named `proxdeploy_static_cache`) that lists your static
+sites' hostnames and respects the header above. It syncs that rule every 10
+minutes and after deploys, and it leaves any other cache rules you have alone.
+After a deploy, update or nginx change it purges that site's hostname from the
+cache, so changes show up straight away.
+
+Apps (sites with a port), redirects and imported sites are never cached.
+
+- Needs the two extra token permissions listed under
+  [Requirements](#requirements). Until the token has them, the site sheet's
+  **Cloudflare cache** row says so and nothing else changes.
+- `proxdeploy cache` re-applies the rules now.
+- `CF_CACHE=0` in `.env` turns the feature off.
+
+### Importing older sites
+
+If the Pi already served sites before you installed ProxDeploy, **New → Import
+existing sites** (or `proxdeploy import`) lists every hostname nginx serves that
+ProxDeploy doesn't know about, including ones a cloudflared tunnel sends straight
+to a local port. Import one and it appears in the list with an **Imported** chip.
+
+Importing changes nothing on the server. ProxDeploy keeps the site's nginx files
+exactly as they are (and saves a copy in `adopted/`), so:
+
+- **Pause, resume, sleep and logs** work. Pausing takes the original config
+  down and puts it back, byte for byte, on resume.
+- **Update, extensions and converting** are off, because ProxDeploy didn't
+  write the config and won't rewrite it.
+- **Delete** only takes the site off the list. It never removes files, nginx
+  config or DNS.
+
+Set the site's systemd unit in its settings so Pause and Sleep can stop the app.
+
 ---
 
 ## Configuration reference
@@ -536,6 +584,8 @@ commented version.
 | `API_KEY` | no | Enables the CLI. Blank disables API-key auth entirely |
 | `GITHUB_TOKEN` | no | Deploy/update private repos. Redacted from logs |
 | `PUBLIC_STATUS` | no | Site keys allowed on the public status feed. Blank → endpoint 404s |
+| `CF_CACHE` | no | `0` turns off [Cloudflare caching](#cloudflare-caching-for-static-sites). Default on |
+| `NODES` | no | Other machines to deploy to, each running the [node agent](node-agent/README.md). See `.env.example` |
 | `PUBLIC_URL` | for idle sleep | The dashboard's public https address, which a sleeping site's page calls to wake it, e.g. `https://deploy.example.com/` |
 | `PORT` | no | Dashboard port. Default `2096` |
 | `BIND` | no | Dashboard bind address. Default `127.0.0.1` — leave it |
@@ -609,6 +659,7 @@ proxdeploy/
 ├── monitor.py              Background uptime, encryption and certificate checks + alerts
 ├── ratelimit.py            Brute-force limits for the login form and the API key
 ├── pausepages.py           The paused-page library: validation and rendering
+├── cfcache.py              Cloudflare cache rules and purges for static sites
 ├── nginx/proxdeploy-visits.conf  What counts as a visit for Sleep when idle (to /etc/nginx/conf.d/)
 ├── pause_themes/           One Jinja file per paused-page theme, plus base.html
 ├── requirements.txt        Python dependencies (flask, bcrypt, requests)
@@ -618,16 +669,19 @@ proxdeploy/
 ├── .env.example            Environment variable template — copy to .env
 ├── templates/
 │   ├── index.html          Dashboard UI
+│   ├── machine.html        Machine page (CPU, RAM, disk, tunnels), shared with nodes
 │   └── login.html          Login page
 ├── static/
 │   ├── ui.css              Shared styles (light + dark)
 │   └── ui.js               Shared UI helpers
 ├── cli/
 │   └── proxdeploy          Optional command-line client (runs on your laptop)
+├── node-agent/             Worker agent for extra Pis — see node-agent/README.md
 ├── docs/
 │   ├── SETUP.md            Full step-by-step installation guide
 │   └── SECURITY.md         Threat model and hardening notes
 ├── logs/                   Per-site log files      (created at runtime)
+├── adopted/                Original nginx files of imported sites (created at runtime)
 ├── services/               Reserved                (created at runtime)
 ├── config.json             Service registry + password hash (created at runtime)
 └── monitor_state.json      Last health results and sent alerts (created at runtime)
@@ -780,14 +834,20 @@ root credentials.
 ## Changelog
 
 ### December 2026
+- **The node agent is released.** `node-agent/` holds the worker that lets one
+  ProxDeploy deploy to several Pis, with install steps in its README.
+- **Import existing sites.** Older sites nginx already serves can be listed,
+  paused and slept without ProxDeploy touching their config.
+- **Cloudflare caching for static sites**, with automatic purges after deploys.
 - **Sleep now** (`proxdeploy sleep`, a button in site settings) and a friendlier
   wake page: "Getting things ready for you" with a live "Starting up" line.
 - **Sleep when idle.** Off by default. A site can sleep after 1 to 30 days
   without real visits and wakes when the next person opens it. `proxdeploy idle`,
   **Sleep when idle** in site settings, `nginx/proxdeploy-visits.conf`, agent 1.4.0.
-- **Same machine page for every Pi.** `/pi1/machine` and `/pi2/` now share one
-  template with the same CPU, RAM, disk and tunnel details; Pi 1 reads its tunnel
-  connections from cloudflared's `/ready` endpoint.
+- **Same machine page for every Pi.** The controller's `/machine` page and each
+  node's page now share one template with the same CPU, RAM, disk and tunnel
+  details; the controller reads its tunnel connections from cloudflared's `/ready`
+  endpoint.
 - **Themes for paused pages.** Classic (the existing look) plus Terminal, Night
   sky, Stand by, Countdown, Blueprint and Glitch. `--theme` in the CLI, **Look**
   in the pause sheet with the live preview. Themes live in `pause_themes/`.

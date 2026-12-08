@@ -109,7 +109,7 @@ async function pollHealth() {
   patch($("#health"),
     item("nginx", h.nginx, state(h.nginx, "Serving")) +
     tunnels.map(t => item(t.unit, t.active, state(t.active, t.connections ? `${t.connections} edge connections` : "Running"))).join("") +
-    item(h.process || "proxnode-agent", true, h.process ? (h.version || "Running") : "v" + h.version));
+    item(h.process || "proxdeploy-agent", true, h.process ? (h.version || "Running") : "v" + h.version));
 }
 
 async function pollNodes() {

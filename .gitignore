@@ -36,3 +36,9 @@ monitor_state.json.tmp
 
 # Hand-made backups on the server
 *.bak*
+
+# Imported sites: original nginx files (runtime)
+adopted/
+
+# Local backup archives
+*.tgz
