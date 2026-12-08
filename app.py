@@ -824,7 +824,10 @@ def normalize_redirect_target(target):
     return True, target
 
 def write_site_config(key, svc):
-    """Regenerate a site's full nginx config from its stored metadata."""
+    """Regenerate a site's full nginx config from its stored metadata.
+    Imported sites get their own original config back instead."""
+    if svc.get("adopted"):
+        return restore_adopted(key, svc)
     fqdn = svc_fqdn(key, svc)
     if svc.get("redirect_to"):
         return write_redirect_config(key, fqdn, svc["redirect_to"], svc.get("preserve_path"))
@@ -1225,6 +1228,9 @@ def update():
     subdomain, svc, err = get_service_or_error(request.json)
     if err:
         return err
+    aerr = adopted_error(svc, 'update it from GitHub')
+    if aerr:
+        return aerr
     if svc.get("redirect_to"):
         return jsonify({"ok": False, "error": "Redirects have no repo to update — edit the redirect instead."})
 
@@ -1288,6 +1294,19 @@ def delete():
     record_id = svc.get("cf_record_id")
     unit      = svc.get("service_name") or ""
     node      = svc_node(svc)
+
+    if svc.get("adopted"):
+        # Imported: never delete files, DNS or the app. Undo a pause, then forget it.
+        if svc.get("status") == "paused":
+            ok, msg = resume_site(subdomain)
+            if not ok:
+                return jsonify({"ok": False, "error": f"Resume it first: {msg}"})
+        with config_lock:
+            cfg = load_config()
+            cfg.get("services", {}).pop(subdomain, None)
+            save_config(cfg)
+        log(subdomain, "Taken off the list. Its files, nginx config and DNS were left alone.")
+        return jsonify({"ok": True, "message": f"{subdomain} is no longer listed. Nothing on the Pi was changed."})
 
     log(subdomain, f"Removing {svc_fqdn(subdomain, svc)}")
 
@@ -1353,6 +1372,185 @@ def delete():
     if not ok:
         return jsonify({"ok": False, "error": f"{subdomain} removed, but the Nginx reload failed — check its logs."})
     return jsonify({"ok": True, "message": f"{subdomain} removed."})
+
+# ── Imported sites ────────────────────────────────────────────────────────────
+# Sites set up by hand before ProxDeploy (or outside it) can be listed without
+# ProxDeploy ever rewriting their nginx config. Importing keeps an exact copy of
+# the config files involved in ADOPT_DIR. Pause and Sleep take the site's file
+# out of sites-enabled and put the paused page in its place; Resume, and
+# anything else that would regenerate the config, writes the originals back
+# byte for byte. Removing an imported site only takes it off the list.
+ADOPT_DIR = os.path.join(BASE_DIR, "adopted")
+
+def _server_blocks(text):
+    """(server_names, listen_ports, root, proxy_port, is_default) per server block."""
+    out = []
+    for m in re.finditer(r'\bserver\s*\{', text):
+        depth, i = 1, m.end()
+        while depth and i < len(text):
+            depth += {"{": 1, "}": -1}.get(text[i], 0); i += 1
+        body = text[m.end():i - 1]
+        names = [n.lower() for blk in re.findall(r'^\s*server_name\s+([^;]+);', body, re.M) for n in blk.split()]
+        listens = re.findall(r'^\s*listen\s+([^;]+);', body, re.M)
+        ports = []
+        for l in listens:
+            mm = re.match(r'(?:[\d.]+:|\[[^\]]*\]:)?(\d+)', l.strip())
+            if mm:
+                ports.append(int(mm.group(1)))
+        root = (re.findall(r'^\s*root\s+([^;]+);', body, re.M) or [None])[0]
+        proxy = re.findall(r'proxy_pass\s+https?://(?:127\.0\.0\.1|localhost):(\d+)', body)
+        default = any("default_server" in l for l in listens) or names in ([], ["_"])
+        out.append((names, ports or [80], root, int(proxy[0]) if proxy else None, default))
+    return out
+
+def import_candidates():
+    """Hostnames this Pi serves (its tunnels and nginx) that ProxDeploy doesn't
+    list, each with the nginx file that answers for it."""
+    services = load_config().get("services", {})
+    known = {svc_fqdn(k, s).lower() for k, s in services.items()}
+    enabled = {}
+    for f in sorted(Path(NGINX_ENABLED).iterdir()) if os.path.isdir(NGINX_ENABLED) else []:
+        try:
+            enabled[f.name] = (f.read_text(), f.is_symlink())
+        except OSError:
+            continue
+    # What each tunnel rule sends where (hostname -> port), on this machine
+    ingress = {}
+    paths = {TUNNEL_CONFIG} | {str(p) for p in Path("/etc").glob("cloudflared*/config.yml")}
+    rule = re.compile(r'^\s*-\s*hostname:\s*["\']?([^"\'\s]+)["\']?\s*\n\s*service:\s*["\']?'
+                      r'https?://(?:localhost|127\.0\.0\.1)(?::(\d+))?', re.M)
+    for path in sorted(paths):
+        try:
+            for host, port in rule.findall(Path(path).read_text()):
+                ingress.setdefault(host.lower(), int(port or 80))
+        except OSError:
+            continue
+    found = {}
+    def add(host, fname, block, port):
+        names, ports, root, proxy, _ = block
+        if host in known or host in found or "*" in host or host in ("localhost", "_"):
+            return
+        domain = next((d for d in sorted(DOMAINS, key=len, reverse=True)
+                       if host == d or host.endswith("." + d)), None)
+        found[host] = {"fqdn": host, "file": fname, "port": port, "domain": domain,
+                       "root": root.strip() if root else None, "proxy_port": proxy,
+                       "symlink": enabled[fname][1]}
+    # 1. hosts named in an enabled server block on a port the tunnels reach
+    for fname, (text, _) in enabled.items():
+        for block in _server_blocks(text):
+            for host in block[0]:
+                tport = ingress.get(host)
+                if tport is None and 80 not in block[1]:
+                    continue        # nothing sends this host to that port
+                if tport is not None and tport not in block[1]:
+                    continue
+                add(host, fname, block, tport or 80)
+    # 2. tunnel hosts that land on a port's default server (no name match)
+    for host, tport in ingress.items():
+        if host in found or host in known or tport == 80:
+            continue
+        for fname, (text, _) in enabled.items():
+            block = next((b for b in _server_blocks(text) if tport in b[1] and b[4]), None)
+            if block:
+                add(host, fname, block, tport)
+                break
+    return sorted(found.values(), key=lambda c: c["fqdn"])
+
+def adopted_error(svc, action):
+    if svc and svc.get("adopted"):
+        return jsonify({"ok": False, "error": f"This site was imported, so ProxDeploy doesn't change its nginx "
+                        f"config and can't {action}."})
+    return None
+
+def _write_root_file(path, data):
+    """Write a config file that may belong to root (chown it to us first)."""
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        run_cmd(f"sudo chown {os.getuid()}:{os.getgid()} {path}")
+    with open(path, "w") as f:
+        f.write(data)
+
+def adopted_take_down(key, svc):
+    """Before the paused page goes in: switch off the site's own nginx file."""
+    nf = svc.get("nginx_file")
+    link = os.path.join(NGINX_ENABLED, nf or "")
+    if nf and nf != key and os.path.islink(link):
+        os.remove(link)
+
+def restore_adopted(key, svc):
+    """Put an imported site's original nginx files back exactly as they were."""
+    files = svc.get("adopt_files") or {}
+    for name, was in files.items():
+        if not re.fullmatch(r'[A-Za-z0-9._\-]+', name):
+            continue
+        avail, link = os.path.join(NGINX_SITES, name), os.path.join(NGINX_ENABLED, name)
+        saved = os.path.join(ADOPT_DIR, name)
+        if was.get("existed") and os.path.exists(saved):
+            original = Path(saved).read_text()
+            if not os.path.exists(avail) or Path(avail).read_text() != original:
+                _write_root_file(avail, original)
+            if was.get("enabled") and not os.path.lexists(link):
+                os.symlink(avail, link)
+            elif not was.get("enabled") and os.path.islink(link):
+                os.remove(link)
+        elif not was.get("existed"):
+            for path in (link, avail):
+                if os.path.lexists(path):
+                    os.remove(path)
+    return os.path.join(NGINX_SITES, svc.get("nginx_file") or key)
+
+@app.route("/api/import/candidates")
+@login_required
+def import_list():
+    return jsonify({"ok": True, "sites": import_candidates()})
+
+@app.route("/api/import", methods=["POST"])
+@login_required
+def import_site():
+    """List an existing site in ProxDeploy without changing it."""
+    data = request.json or {}
+    fqdn = (data.get("fqdn") or "").strip().lower()
+    cand = next((c for c in import_candidates() if c["fqdn"] == fqdn), None)
+    if not cand:
+        return jsonify({"ok": False, "error": f"{fqdn or 'That site'} isn't an unlisted site on this Pi."})
+    if not cand["domain"]:
+        return jsonify({"ok": False, "error": f"{fqdn} isn't on a domain ProxDeploy knows. Connect its domain first."})
+    if not cand["symlink"]:
+        return jsonify({"ok": False, "error": f"{fqdn} is served by {NGINX_ENABLED}/{cand['file']}, a plain file "
+                        f"rather than a link to sites-available. Move it to sites-available and link it first."})
+    domain = cand["domain"]
+    label = fqdn[:-len(domain)].rstrip(".") if fqdn != domain else "@"
+    key = service_key("" if label == "@" else label, domain)
+    if not valid_subdomain(key) or key in load_config().get("services", {}):
+        return jsonify({"ok": False, "error": f"The name {key!r} is already taken in ProxDeploy."})
+    os.makedirs(ADOPT_DIR, mode=0o700, exist_ok=True)
+    files = {}
+    for name in {cand["file"], key}:
+        avail = os.path.join(NGINX_SITES, name)
+        existed = os.path.exists(avail)
+        files[name] = {"existed": existed, "enabled": os.path.lexists(os.path.join(NGINX_ENABLED, name))}
+        if existed:
+            with open(avail) as f, open(os.path.join(ADOPT_DIR, name), "w") as out:
+                out.write(f.read())
+    # ProxDeploy must be able to swap in the paused page later
+    for name in files:
+        avail = os.path.join(NGINX_SITES, name)
+        if os.path.exists(avail) and not os.access(avail, os.W_OK):
+            run_cmd(f"sudo chown {os.getuid()}:{os.getgid()} {avail}", name=key)
+    record = {
+        "domain": domain, "fqdn": fqdn, "status": "online", "adopted": True,
+        "nginx_file": cand["file"], "adopt_files": files, "project": "Imported",
+        "deployed_at": datetime.now().isoformat(),
+    }
+    if cand["proxy_port"]:
+        record["port"] = str(cand["proxy_port"])
+    if cand["root"]:
+        record["web_root"] = cand["root"]
+    with config_lock:
+        cfg = load_config()
+        cfg.setdefault("services", {})[key] = record
+        save_config(cfg)
+    log(key, f"Imported {fqdn} (served by {cand['file']}). Its nginx config was saved and is never rewritten.")
+    return jsonify({"ok": True, "key": key, "message": f"{fqdn} is now listed. ProxDeploy keeps its nginx config as it is."})
 
 # ── Pause / Resume ────────────────────────────────────────────────────────────
 def site_units(svc):
@@ -1481,6 +1679,8 @@ def do_pause(data, idle=False):
                                                              res.get("direct_port"), note)}
 
     direct = direct_tunnel_port(fqdn)
+    if svc.get("adopted") and not already:
+        adopted_take_down(subdomain, svc)
     disabled = list(svc.get("pause_disabled_units") or []) if already else []
     if not already:
         # Stop the apps first: frees RAM/CPU, and frees the port for nginx when
@@ -1613,7 +1813,7 @@ CACHE_SYNC_EVERY = 600
 def cacheable(svc):
     """Static files only: no app, no redirect, and no app mounted at a path
     (the cache rule matches a whole hostname)."""
-    if svc.get("port") or svc.get("redirect_to"):
+    if svc.get("port") or svc.get("redirect_to") or svc.get("adopted"):
         return False
     return not any(ext.get("port") for ext in (svc.get("extensions") or {}).values())
 
@@ -1845,6 +2045,9 @@ def idle_setting():
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
+    aerr = adopted_error(svc, 'log its visits for idle sleep (Sleep now still works)')
+    if aerr:
+        return aerr
     try:
         days = int(data.get("days") or 0)
     except (TypeError, ValueError):
@@ -1968,6 +2171,9 @@ def ext_add():
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
+    aerr = adopted_error(svc, 'add path extensions')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Path extensions")
     if guard:
         return guard
@@ -2188,6 +2394,9 @@ def convert_to_extension():
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
+    aerr = adopted_error(svc, 'move it')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Converting a site")
     if guard:
         return guard
@@ -2263,6 +2472,9 @@ def detach_extension():
     subdomain, svc, err = get_service_or_error(data)   # subdomain = the parent
     if err:
         return err
+    aerr = adopted_error(svc, 'move it')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Detaching an extension")
     if guard:
         return guard
@@ -2338,6 +2550,9 @@ def convert_to_subdomain():
     subdomain, svc, err = get_service_or_error(data)
     if err:
         return err
+    aerr = adopted_error(svc, 'move it')
+    if aerr:
+        return aerr
     guard = remote_only_error(svc, "Renaming or moving a site")
     if guard:
         return guard

@@ -74,6 +74,8 @@
     </label>
   </div>
 
+  <div id="import-hint"></div>
+
   <div id="groups" aria-live="off">
     <div class="list" aria-hidden="true"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
   </div>
@@ -283,6 +285,24 @@
       <button class="btn primary" type="submit" id="n-connect" data-busy="Connecting">Connect</button>
     </div>
   </form>
+</dialog>
+
+<!-- ── Import existing sites ───────────────────────────────────────────────── -->
+<dialog class="sheet" id="import-sheet" aria-labelledby="import-title">
+  <div class="sheet-head">
+    <div class="titles">
+      <h2 class="sheet-title" id="import-title">Import existing sites</h2>
+      <p class="sheet-sub">Sites this Pi already serves that aren't listed here, usually ones set up before ProxDeploy. Importing lists a site without changing it: ProxDeploy keeps a copy of its nginx config, never rewrites it, and puts it back exactly after a pause. Removing an imported site only takes it off the list.</p>
+    </div>
+    <button class="icon-btn" type="button" data-close aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+  <div class="sheet-body">
+    <div class="items" id="import-list" aria-live="polite"><div class="none">Looking…</div></div>
+  </div>
+  <div class="sheet-foot">
+    <span class="spacer"></span>
+    <button class="btn" type="button" data-close>Done</button>
+  </div>
 </dialog>
 
 <!-- ── Site sheet (manage one site) ───────────────────────────────────────── -->
@@ -553,7 +573,7 @@ function rowHTML(k) {
   const s = svcOf(k), r = state.resources[k] || {};
   const url = `https://${fqdnOf(k)}`;
   const paused = s.status === "paused";
-  const node = isRemote(k) ? `<span class="chip">${esc(nodeLabel(nodeOf(k)))}</span>` : "";
+  const node = (isRemote(k) ? `<span class="chip">${esc(nodeLabel(nodeOf(k)))}</span>` : "") + (s.adopted ? `<span class="chip">Imported</span>` : "");
   let meta;
   if (s.redirect_to) {
     meta = `<span class="repo">→ ${esc(s.redirect_to)}${s.preserve_path ? " <span style='color:var(--label-3)'>· keeps path</span>" : ""}</span>`;
@@ -812,11 +832,13 @@ $("#pause-form").addEventListener("submit", async e => {
 async function doDelete(k) {
   const s = svcOf(k);
   const ok = await confirmDialog({
-    title: `Remove ${fqdnOf(k)}?`,
-    body: s.redirect_to
+    title: s.adopted ? `Take ${fqdnOf(k)} off the list?` : `Remove ${fqdnOf(k)}?`,
+    body: s.adopted
+      ? "It keeps running exactly as it is: its files, nginx config and DNS aren't touched. You can import it again later."
+      : s.redirect_to
       ? "The redirect, its nginx config and its DNS record will be removed."
       : `Its files, nginx config${Object.keys(s.extensions || {}).length ? ", path extensions" : ""} and Cloudflare DNS record will be deleted${isRemote(k) ? ` from ${esc(nodeLabel(nodeOf(k)))}` : ""}. This can't be undone.`,
-    confirm: "Remove", destructive: true,
+    confirm: s.adopted ? "Take off list" : "Remove", destructive: !s.adopted,
   });
   if (!ok) return;
   if ($("#site-sheet").open) $("#site-sheet").close();
@@ -828,6 +850,7 @@ async function doDelete(k) {
 $("#new-btn").addEventListener("click", e => openMenu(e.currentTarget, [
   { label: "Deploy a site", icon: "rocket", run: openDeploy },
   { label: "Add a redirect", icon: "redirect", run: openRedirect },
+  { label: "Import existing sites", icon: "server", run: openImport },
   "-",
   { label: "Connect a domain", icon: "globe", run: openDomain },
 ]));
@@ -952,6 +975,42 @@ $("#redirect-form").addEventListener("submit", async e => {
 });
 
 // ── Domain sheet ──────────────────────────────────────────────────────────
+// ── Import existing sites ─────────────────────────────────────────────────
+let importCands = [];
+function importAbout(c) {
+  const what = c.proxy_port ? `App on port ${c.proxy_port}` : c.root ? `Static files in ${c.root}` : "Custom nginx config";
+  return `${what} · nginx file ${c.file}${c.domain ? "" : " · its domain isn't connected"}`;
+}
+function renderImport() {
+  const list = $("#import-list");
+  if (!importCands.length) { list.innerHTML = `<div class="none">Every site this Pi serves is listed.</div>`; return; }
+  list.innerHTML = importCands.map(c => `<div class="item">
+    <div class="grow"><div class="t">${esc(c.fqdn)}</div><div class="s" style="white-space:normal">${esc(importAbout(c))}</div></div>
+    <button class="btn" type="button" data-import="${esc(c.fqdn)}" data-busy="Importing" ${c.domain ? "" : "disabled"} aria-label="Import ${esc(c.fqdn)}">Import</button>
+  </div>`).join("");
+}
+async function loadImportCands() {
+  const d = await api("api/import/candidates");
+  importCands = d.ok ? d.sites : [];
+  const n = importCands.length;
+  $("#import-hint").innerHTML = n ? `<div class="notice" style="margin-bottom:12px">${icon("info")}<span>${n} site${n > 1 ? "s" : ""} on this Pi ${n > 1 ? "aren't" : "isn't"} listed here. <button class="linkbtn" type="button" id="import-open">Review and import</button></span></div>` : "";
+  if ($("#import-open")) $("#import-open").onclick = openImport;
+  if ($("#import-sheet").open) renderImport();
+}
+async function openImport() {
+  renderImport();
+  openDialog($("#import-sheet"));
+  await loadImportCands();
+}
+$("#import-list").addEventListener("click", async e => {
+  const b = e.target.closest("[data-import]");
+  if (!b) return;
+  const res = await busy(b, () => api("api/import", { fqdn: b.dataset.import }));
+  report(res);
+  if (res.ok) { await pollStatus(); await loadImportCands(); }
+});
+loadImportCands();
+
 function openDomain() {
   $("#domain-form").reset();
   $("#n-report").innerHTML = "";
@@ -1040,16 +1099,19 @@ function renderSite(first) {
   // Only rebuild the form body on open — polling re-renders would wipe typing.
   // Live bits (status, resources, lists) update through their own ids below.
   if (first) {
-    const exts = !redirect && !remote;
+    const exts = !redirect && !remote && !s.adopted;
     $("#s-body").innerHTML = `
       <div class="actionbar">
-        ${redirect ? "" : `<button class="btn" data-sact="update" data-busy="Updating">${icon("update")}Update</button>
+        ${redirect || s.adopted ? "" : `<button class="btn" data-sact="update" data-busy="Updating">${icon("update")}Update</button>`}
+        ${redirect ? "" : `
         <button class="btn" data-sact="restart" data-busy="Restarting">${icon("restart")}Restart</button>`}
         <button class="btn" data-sact="pause" id="s-pause"></button>
         ${s.service_name && !redirect ? `<button class="btn" data-sact="sleep" id="s-sleep" data-busy="Sleeping" ${paused ? "hidden" : ""}>${icon("moon")}Sleep now</button>` : ""}
         ${paused ? `<button class="btn" data-sact="pagepick">Change page</button>` : ""}
         ${redirect ? `<button class="btn" data-sact="open">${icon("external")}Open</button>` : `<button class="btn" data-sact="logs">${icon("logs")}Logs</button>`}
       </div>
+
+      ${s.adopted ? noticeHTML("", `Imported site. ProxDeploy keeps its nginx config (<code>${esc(s.nginx_file)}</code>) exactly as it was: Pause, Sleep and Resume work, and Remove only takes it off the list. Update, path extensions, moves and idle sleep aren't available.`) : ""}
 
       <div class="items" id="s-facts"></div>
 
@@ -1073,7 +1135,7 @@ function renderSite(first) {
         <div style="display:flex;justify-content:flex-end"><button class="btn primary" type="submit" data-busy="Saving">Save</button></div>
       </form>
 
-      ${redirect ? "" : `
+      ${redirect || s.adopted ? "" : `
       <div class="fset">
         <h3 class="fset-title">${s.service_name ? `<label for="s-idle">Sleep when idle</label>` : "Sleep when idle"}</h3>
         <p class="help" id="s-idle-help">Stop the app after a stretch without visitors to save memory. The next person to open the site sees a short "waking up" page, and the site is back in a few seconds. Bots and uptime checks don't count as visits, and they don't wake it.</p>
@@ -1137,7 +1199,7 @@ function renderSite(first) {
       ${remote && !redirect ? noticeHTML("", `Path extensions and moves are only available for sites on ${esc(nodeLabel(BOOT.localNode))}.`) : ""}
 
       <div style="display:flex;justify-content:flex-start;padding-top:4px;border-top:0.5px solid var(--separator)">
-        <button class="btn plain danger" data-sact="delete" style="margin-top:12px">${icon("trash")}Remove ${redirect ? "redirect" : "site"}…</button>
+        <button class="btn plain danger" data-sact="delete" style="margin-top:12px">${icon("trash")}${s.adopted ? "Take off the list…" : `Remove ${redirect ? "redirect" : "site"}…`}</button>
       </div>`;
     wireSite(k);
     // Initial values

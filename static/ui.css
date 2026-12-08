@@ -160,6 +160,8 @@ button, input, select, textarea { font: inherit; color: inherit; letter-spacing:
 .btn:active { transform: scale(0.97); transition-duration: 60ms; }
 .btn:disabled { opacity: 0.45; cursor: default; transform: none; }
 .input:disabled { opacity: 0.45; cursor: not-allowed; }
+.linkbtn { background: none; border: 0; padding: 0; font: inherit; color: var(--tint); font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.linkbtn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 2px; }
 .btn.primary { background: var(--tint-fill); color: var(--on-tint); font-weight: 600; }
 .btn.primary:hover { background: color-mix(in srgb, var(--tint-fill) 88%, black); }
 .btn.plain { background: transparent; color: var(--tint); padding: 0 8px; }

@@ -32,6 +32,8 @@ Usage:
                                                  the next visitor wakes it (off by default)
   proxdeploy sleep   <site>                      sleep now; the next visitor wakes it
   proxdeploy cache                               re-apply the Cloudflare cache rules for static sites
+  proxdeploy import                              list sites this Pi serves that ProxDeploy doesn't list
+  proxdeploy import <hostname>                   list one of them, keeping its nginx config as it is
   proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on ('-' clears it)
   proxdeploy delete  <site>                      remove site, nginx config, DNS record
   proxdeploy logs    <site>                      show last 200 log lines
@@ -554,6 +556,24 @@ def cmd_cache(args, cfg):
         sys.exit(1)
 
 
+def cmd_import(args, cfg):
+    if args:
+        result = ssh_api(cfg, "POST", "/api/import", {"fqdn": args[0]})
+        print(result.get("message") if result.get("ok") else f"Error: {result.get('error')}")
+        if not result.get("ok"):
+            sys.exit(1)
+        return
+    result = ssh_api(cfg, "GET", "/api/import/candidates")
+    sites = result.get("sites") or []
+    if not sites:
+        print("Every site this Pi serves is listed.")
+        return
+    print("Sites this Pi serves that ProxDeploy doesn't list (proxdeploy import <hostname>):\n")
+    for c in sites:
+        what = f"app on port {c['proxy_port']}" if c.get("proxy_port") else (c.get("root") or "custom config")
+        print(f"  {c['fqdn']:<32} {what:<34} nginx file {c['file']}")
+
+
 def cmd_pages(args, cfg):
     if args and args[0] == "preview":
         pos, opts = parse_page_flags(args[1:])
@@ -609,6 +629,7 @@ COMMANDS = {
     "idle":    cmd_idle,
     "sleep":   _simple("/api/sleep", "sleep"),
     "cache":   cmd_cache,
+    "import":  cmd_import,
     "resume":  _simple("/api/resume", "resume"),
     "service": cmd_service,
 }
