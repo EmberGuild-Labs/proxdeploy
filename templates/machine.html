@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<title>{{ node }} · ProxDeploy</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23e8590c'/%3E%3Ctext x='16' y='22' font-family='-apple-system,sans-serif' font-size='18' font-weight='700' fill='white' text-anchor='middle'%3EP%3C/text%3E%3C/svg%3E">
+<!-- One machine page, shared by the controller (/machine) and every node
+     agent (node-agent/). Keep the agent's copy identical to this one.
+     Each side passes its own relative paths: `ctl` (the controller's base),
+     `static_base`, and `urls` for sysinfo / health / resources, which both
+     sides answer in the same shape. Relative paths only (mounted under a prefix). -->
+<link rel="stylesheet" href="{{ static_base }}ui.css">
+</head>
+<body>
+
+<header class="toolbar">
+  <div class="toolbar-inner">
+    <a class="brand" href="{{ ctl }}"><span class="brand-mark" aria-hidden="true">P</span><span class="brand-name">ProxDeploy</span></a>
+    <nav class="switcher" aria-label="Machines" id="switcher" hidden></nav>
+    <span class="spacer"></span>
+    <a class="btn" href="{{ ctl }}"><span class="hide-sm">Open the </span>Dashboard</a>
+  </div>
+</header>
+
+<main class="page">
+  <div class="page-head">
+    <div class="titles">
+      <h1 class="large-title" id="title">{{ node }}</h1>
+      <p class="subtitle"><span class="mono">{{ hostname }}</span> · {{ role }} · <span id="summary">Loading…</span></p>
+    </div>
+  </div>
+
+  <section class="fleet" aria-label="Health">
+    <div class="tile">
+      <div class="tile-head"><span class="dot" id="h-dot"></span><span class="tile-name">Resources</span><span class="tile-sub" id="h-up"></span></div>
+      <div class="meters" id="meters">
+        <div class="meter"><span class="k">CPU</span><div class="track"><i></i></div><span class="v">—</span></div>
+        <div class="meter"><span class="k">RAM</span><div class="track"><i></i></div><span class="v">—</span></div>
+        <div class="meter"><span class="k">Disk</span><div class="track"><i></i></div><span class="v">—</span></div>
+      </div>
+    </div>
+    <div class="tile">
+      <div class="tile-head"><span class="tile-name">Services</span></div>
+      <div class="items" id="health" style="background:none;margin:-4px -14px -8px -14px"></div>
+    </div>
+  </section>
+
+  <h2 class="section-title" style="margin-bottom:12px">Sites on this machine</h2>
+  <div id="sites"><div class="list" aria-hidden="true"><div class="skeleton"></div><div class="skeleton"></div></div></div>
+</main>
+
+<dialog class="panel" id="log-panel" aria-labelledby="l-title">
+  <div class="panel-head">
+    <div class="titles"><h2 class="sheet-title" id="l-title">Logs</h2><p class="sheet-sub" id="l-sub"></p></div>
+    <div class="segmented" role="group" aria-label="Log filter">
+      <button type="button" data-tab="all" aria-pressed="true">All</button>
+      <button type="button" data-tab="errors" aria-pressed="false">Errors<span class="count" id="l-nerr"></span></button>
+    </div>
+    <span class="live"><span class="dot" style="background:var(--green-dot)"></span>Live</span>
+    <button class="icon-btn" type="button" data-close aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+  <pre class="logs" id="l-body" tabindex="0"></pre>
+</dialog>
+
+<script>window.LOGIN_URL = {{ (ctl ~ "login")|tojson }};</script>
+<script src="{{ static_base }}ui.js"></script>
+<script>
+"use strict";
+const { $, $$, esc, icon, api, toast, report, openMenu, openDialog, confirmDialog,
+        fmtUptime, fmtAgo, fmtMB, meter, badge, statusLabel, repoShort, patch, renderLogLines } = UI;
+const NODE = {{ node|tojson }};
+// Site state comes from the controller — it's the source of truth, and acting
+// through it (not the agent directly) keeps its registry in sync. The old page
+// paused sites behind the controller's back, leaving Pi 1 showing them online.
+const CTL = {{ ctl|tojson }};
+const URLS = {{ urls|tojson }};
+let services = {}, res = {}, logKey = null, logTab = "all", logTimer = null;
+
+async function pollSys() {
+  const d = await api(URLS.sysinfo);
+  if (d.ok === false) return;
+  const rows = [
+    ["CPU", d.cpu_percent, `${d.cpu_percent.toFixed(0)}%`],
+    ["RAM", 100 * d.ram_used_mb / d.ram_total_mb, `${fmtMB(d.ram_used_mb)} of ${fmtMB(d.ram_total_mb)}`],
+  ];
+  if (d.disk_total_mb) rows.push(["Disk", 100 * d.disk_used_mb / d.disk_total_mb, `${fmtMB(d.disk_used_mb)} of ${fmtMB(d.disk_total_mb)}`]);
+  patch($("#meters"), rows.map(([k, p, v]) => `<div class="meter"><span class="k">${k}</span>${meter(p)}<span class="v">${v}</span></div>`).join(""));
+}
+
+async function pollHealth() {
+  const h = await api(URLS.health);
+  const item = (name, ok, sub) => `<div class="item"><span class="dot ${ok === true ? "s-online" : ok === false ? "s-error" : ""}"></span>
+    <div class="grow"><div class="t">${esc(name)}</div></div><span class="s">${esc(sub)}</span></div>`;
+  if (h.ok === false) {
+    $("#h-dot").className = "dot s-error";
+    patch($("#health"), item("Agent", false, "unreachable"));
+    return;
+  }
+  // Every cloudflared tunnel on the machine (older agents report just one).
+  const tunnels = h.tunnels || [{ unit: "cloudflared", active: h.cloudflared, connections: h.tunnel_connections }];
+  const allOk = h.nginx && tunnels.every(t => t.active);
+  $("#h-dot").className = "dot " + (allOk ? "s-online" : "s-error");
+  $("#h-up").textContent = "Up " + fmtUptime(h.uptime_s);
+  const state = (on, good) => on == null ? "Unknown" : on ? good : "Stopped";
+  patch($("#health"),
+    item("nginx", h.nginx, state(h.nginx, "Serving")) +
+    tunnels.map(t => item(t.unit, t.active, state(t.active, t.connections ? `${t.connections} edge connections` : "Running"))).join("") +
+    item(h.process || "proxdeploy-agent", true, h.process ? (h.version || "Running") : "v" + h.version));
+}
+
+async function pollNodes() {
+  const d = await api(CTL + "api/nodes");
+  if (!d.nodes) return;
+  const me = d.nodes.find(n => n.name === NODE);
+  if (me && me.label) { $("#title").textContent = me.label; document.title = `${me.label} · ProxDeploy`; }
+  const links = d.nodes.filter(n => n.dashboard);
+  if (links.length > 1) {
+    $("#switcher").hidden = false;
+    patch($("#switcher"), links.map(n => `<a href="${esc(n.dashboard)}" ${n.name === NODE ? 'aria-current="page"' : ""}>${esc(n.label)}</a>`).join(""));
+  }
+}
+
+async function pollSites() {
+  const [s, r] = await Promise.all([api(CTL + "api/status"), api(URLS.resources)]);
+  if (s.ok !== false) { delete s.ok; services = Object.fromEntries(Object.entries(s).filter(([, v]) => v.node === NODE)); }
+  if (r.ok !== false) { delete r.ok; res = r; }
+  render();
+}
+
+function render() {
+  const keys = Object.keys(services).sort();
+  const online = keys.filter(k => services[k].status === "online").length;
+  const paused = keys.filter(k => services[k].status === "paused").length;
+  $("#summary").textContent = `${keys.length} site${keys.length === 1 ? "" : "s"} · ${online} online${paused ? ` · ${paused} paused` : ""}`;
+  if (!keys.length) {
+    patch($("#sites"), `<div class="empty">${icon("moon")}<h3>Nothing hosted here</h3>
+      <p>This machine runs only the management stack. Deploy to it from the dashboard by choosing it in the Machine picker.</p></div>`);
+    return;
+  }
+  patch($("#sites"), `<div class="list">${keys.map(k => {
+    const s = services[k], r = res[k] || {}, isPaused = s.status === "paused";
+    const bits = [];
+    if (s.service_name && r.unit_active === false && !isPaused) bits.push(`<span class="warn">App stopped</span>`);
+    if (r.cpu != null) bits.push(`<span>CPU <b>${r.cpu.toFixed(1)}%</b></span>`);
+    if (r.ram_mb != null) bits.push(`<span>RAM <b>${fmtMB(r.ram_mb)}</b></span>`);
+    if (r.disk_mb != null) bits.push(`<span>Disk <b>${fmtMB(r.disk_mb)}</b></span>`);
+    const up = fmtUptime(r.uptime_s); if (up) bits.push(`<span>Up <b>${up}</b></span>`);
+    return `<div class="row ${isPaused ? "paused" : ""} s-${esc(s.status)}" data-key="${esc(k)}" style="cursor:default">
+      <div class="row-main"><span class="dot"></span><div class="row-text">
+        <div class="row-name"><span>${esc(s.subdomain || s.fqdn)}</span></div>
+        <a class="row-url" href="https://${esc(s.fqdn)}" target="_blank" rel="noopener">${esc(s.fqdn)}</a></div></div>
+      <div class="row-meta"><span class="repo">${s.port ? `App on :${esc(s.port)}` : "Static"} · ${esc(repoShort(s.repo_url))}</span>
+        ${bits.length ? `<span class="res">${bits.join("")}</span>` : ""}</div>
+      <div class="row-actions">${badge(s.status)}
+        <button class="icon-btn" data-act="logs" data-fid="l:${esc(k)}" aria-label="Logs for ${esc(s.fqdn)}" title="Logs">${icon("logs")}</button>
+        <button class="icon-btn" data-act="menu" data-fid="m:${esc(k)}" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for ${esc(s.fqdn)}">${icon("more")}</button>
+      </div></div>`;
+  }).join("")}</div>`);
+}
+
+$("#sites").addEventListener("click", e => {
+  const b = e.target.closest("[data-act]"); if (!b) return;
+  const k = b.closest(".row").dataset.key, s = services[k], paused = s.status === "paused";
+  if (b.dataset.act === "logs") return openLogs(k);
+  const busy = ["deploying", "updating"].includes(s.status);
+  openMenu(b, [
+    { label: "Update from GitHub", icon: "update", disabled: busy, run: () => act("update", k) },
+    { label: "Restart", icon: "restart", disabled: busy || paused, run: () => act("restart", k) },
+    paused ? { label: "Resume", icon: "play", disabled: busy, run: () => act("resume", k) }
+           : { label: "Pause", icon: "pause", disabled: busy, run: () => act("pause", k) },
+    "-",
+    { label: "Open site", icon: "external", run: () => window.open(`https://${s.fqdn}`, "_blank", "noopener") },
+    { label: "Settings in the dashboard", icon: "gear", run: () => location.href = CTL },
+  ]);
+});
+
+async function act(what, k) {
+  const s = services[k];
+  if (what === "pause" && s.port && !s.service_name) {
+    const ok = await confirmDialog({ title: `Pause ${s.fqdn}?`, body: "No systemd service is set, so the app keeps running — only the paused page is shown. Set the service in the dashboard to stop it too.", confirm: "Pause anyway" });
+    if (!ok) return;
+  }
+  report(await api(CTL + "api/" + what, { subdomain: k }));
+  pollSites();
+}
+
+function openLogs(k) {
+  logKey = k;
+  $("#l-sub").textContent = services[k].fqdn;
+  $("#l-body")._html = null;
+  $("#l-body").innerHTML = `<div class="none">Loading…</div>`;
+  openDialog($("#log-panel"));
+  refreshLogs(true);
+  clearInterval(logTimer);
+  logTimer = setInterval(() => !document.hidden && refreshLogs(), 2500);
+}
+async function refreshLogs(stick) {
+  if (!logKey) return;
+  const d = await api(CTL + "api/logs/" + encodeURIComponent(logKey));
+  const body = $("#l-body");
+  const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+  $("#l-nerr").textContent = (d.errors || []).length || "";
+  patch(body, renderLogLines(d[logTab], logTab === "errors" ? "No errors or warnings." : "No log output yet."));
+  if (stick || atBottom) body.scrollTop = body.scrollHeight;
+}
+$$("#log-panel [data-tab]").forEach(b => b.addEventListener("click", () => {
+  logTab = b.dataset.tab;
+  $$("#log-panel [data-tab]").forEach(x => x.setAttribute("aria-pressed", x === b));
+  refreshLogs(true);
+}));
+$("#log-panel").addEventListener("click", e => { if (e.target.closest("[data-close]")) $("#log-panel").close(); });
+$("#log-panel").addEventListener("close", () => { clearInterval(logTimer); logKey = null; });
+
+function every(ms, fn) { fn(); setInterval(() => { if (!document.hidden) fn(); }, ms); }
+every(4000, pollSys);
+every(15000, pollHealth);
+every(5000, pollSites);
+every(30000, pollNodes);
+</script>
+</body>
+</html>

@@ -51,7 +51,8 @@ Browser / CLI
 | **Path extensions** | Mount a second repo at `site.example.com/blog/` |
 | **Redirects** | A "site" that is just a 301 to somewhere else |
 | **Convert without re-uploading** | Rename a site, move it to another domain, or turn it into a path extension — files never move |
-| **Pause / resume** | Swap a site for a lightweight "paused" page and stop its process to free RAM |
+| **Pause / resume** | Swap a site for a page you choose (paused, maintenance, coming soon, 404, 410) with your own wording, and stop its process to free RAM |
+| **Sleep when idle** | Off by default. A site can stop itself after days without visitors and wake up when the next person opens it |
 | **Nested sites** | Deploy `api.blog.example.com` under an existing site from its card |
 | **Live logs** | Per-site log panel with an errors-and-warnings-only tab |
 | **Resource stats** | Per-site disk usage, CPU, RAM, and uptime; plus whole-machine CPU/RAM |
@@ -101,6 +102,11 @@ only need to do the things that can't be done from the Pi:
    the **Edit zone DNS** template. Under **Zone Resources**, choose
    **All zones from an account**, so you never have to edit the token when you
    add a domain later. Copy the token; setup asks for it.
+
+   Optional, for [Cloudflare caching](#cloudflare-caching-for-static-sites): also
+   add **Zone → Cache Rules → Edit** and **Zone → Cache Purge → Purge** to the
+   same token. Without them everything else works and static sites are simply
+   served from your Pi every time.
 
 If you deploy private GitHub repos, you'll also want a GitHub token with read
 access to them. Setup asks for that too, but it's optional.
@@ -237,8 +243,14 @@ proxdeploy deploy <repo_url> <site> <port> [--service unit]
                                                deploy a dynamic (reverse-proxy) site
 proxdeploy update  <site>                      git pull + nginx reload
 proxdeploy restart <site>                      reload nginx (+ restart its systemd unit)
-proxdeploy pause   <site>                      show the paused page and stop its unit
+proxdeploy pause   <site> [page options]       show a paused page and stop its unit
+proxdeploy pages                               list the pages a paused site can show
+proxdeploy pages preview <page> [options]      open a page in your browser without pausing
 proxdeploy resume  <site>                      bring a paused site back
+proxdeploy idle    <site> <days|off>           sleep when idle (1, 3, 7, 14 or 30 days; off by default)
+proxdeploy sleep   <site>                      sleep now; the next visitor wakes it
+proxdeploy cache                               re-apply the Cloudflare cache rules for static sites
+proxdeploy import [hostname]                   list older sites this Pi serves, or add one
 proxdeploy service <site> <unit|->             set the systemd unit Pause/Update act on
 proxdeploy delete  <site>                      remove site, nginx config, DNS record
 proxdeploy logs    <site> [--errors]           last 200 log lines
@@ -295,11 +307,214 @@ and redirects.
 
 ### Pause / resume
 
-Pausing stops the site's systemd unit and swaps its nginx config for a small
-inline "Site paused" page. On a 1 GB Pi this is the difference between running
+Pausing stops the site's systemd unit and swaps its nginx config for a page that
+answers every request. On a 1 GB Pi this is the difference between running
 twenty services and running twenty-five. Resume restores the real config and
 starts the process again. If nginx rejects either config, the change is rolled
 back automatically.
+
+A unit that starts at boot is also switched off at boot while the site is paused
+(`systemctl disable`), so a reboot can't bring a paused app back, and switched on
+again at resume. This needs passwordless sudo for `systemctl enable/disable`
+(`setup.sh` grants all of `systemctl`; older installs, see
+[Upgrading](#upgrading-older-installs-for-timed-pauses)). Without it the pause
+still works and the log notes that the unit stays enabled.
+
+**Sites whose tunnel skips nginx.** Some apps (WebSocket relays, for example) have
+their own cloudflared ingress rule straight to `localhost:<port>`, so nginx never
+sees their visitors. Pausing one stops the app first and then has nginx listen on
+`127.0.0.1:<port>` too, so visitors still get the page. Resume reloads nginx before
+starting the app, so the port is free again. The response says when this happens.
+
+**Choosing the page.** Pick one from the library and, optionally, replace its words:
+
+| Page (`--page`) | Status | Default headline | Use it for |
+|---|---|---|---|
+| `paused` (default) | 503 | This site is paused | Switched off for now |
+| `maintenance` | 503 | Back shortly | Planned work; pair with `--eta` |
+| `coming-soon` | 503 | Coming soon | A site that isn't open yet |
+| `updating` | 503 | Updating | A short update; with `--until` it reloads itself when done |
+| `sleeping` | 503 | This site is asleep | Off for a season; set a wake-up time with `--until` |
+| `private` | 403 | This site is private | Closed to the public; optional `--link` elsewhere |
+| `moved` | 410 | This site has moved | Needs `--link`; forwards visitors there after 10 seconds |
+| `not-found` | 404 | Nothing here | Act as if nothing is at the address |
+| `gone` | 410 | This site has closed | Closed for good; pair with `--link` to where it went |
+
+**Choosing the look.** Any page can wear any theme (`--theme`, or **Look** in the
+pause sheet). The page still decides the words and the HTTP status.
+
+| Theme (`--theme`) | Look | Pairs well with |
+|---|---|---|
+| `classic` (default) | Flat background, gradient headline, one accent dot. Light and dark. | Anything |
+| `terminal` | A shell session: `curl -I`, the status code, `cat notice.txt`, a blinking cursor. Dark. | Maintenance, Updating |
+| `night-sky` | Stars, a crescent moon, a shooting star, "Wakes up" with a countdown. Dark. | Sleeping |
+| `standby` | A retro TV test card with colour bars and "Please stand by" ("Error 404" on 404s). Dark. | Updating, Maintenance |
+| `countdown` | Big flip-clock cards ticking down to the resume time, or the status code without one. Light and dark. | Coming soon, timed pauses |
+| `blueprint` | A technical drawing on a blue grid with a dimension line, a title block and a rubber stamp ("Under revision", "Void"...). Dark. | Maintenance, Gone |
+| `glitch` | The status code with an RGB split that glitches on load, then settles. Dark. | Not found, Gone |
+
+```bash
+proxdeploy pause blog --page sleeping --theme night-sky --until "2027-01-05 09:00"
+proxdeploy pause blog --theme terminal          # on a paused site: change only the look
+```
+
+Every theme is self-contained (no outside requests), readable at 320px wide, keeps
+text contrast at 4.5:1 or better, and stops its motion for visitors who ask for
+reduced motion and in the dashboard preview. Themes are files in `pause_themes/`;
+[pause_themes/README.md](pause_themes/README.md) describes how to add one.
+
+`moved` is for telling people where a site went. For a permanent move that search
+engines should follow, add a redirect in the dashboard instead.
+
+```bash
+proxdeploy pause blog --page maintenance --eta "Monday morning"
+proxdeploy pause shop --page gone --message "We moved to a new home." --link https://newshop.example.org
+proxdeploy pause blog --title "Taking a break"          # on a paused site: changes only that
+proxdeploy pause blog --page updating --until 20m       # comes back by itself in 20 minutes
+proxdeploy pause blog --until none                      # keep it paused, drop the timer
+proxdeploy pages preview coming-soon --title "Soon"     # look first, pause nothing
+```
+
+`--title` (90 characters), `--message` (600; a blank line starts a new paragraph),
+`--eta` (an "Expected back" note), `--link` + `--link-text` (one button, http(s) only),
+`--until` (when to resume by itself: `45m`, `2h`, `1d`, `18:00`, `"tomorrow 9:00"`,
+`"2026-12-24 18:00"` in your own time zone, or a full ISO time; `none` clears it).
+On a paused site, `pause` without `--page` changes only the options you pass.
+
+**Timed pauses.** With a back-at time the controller resumes the site by itself
+(it checks every 20 seconds, and retries every 5 minutes if a resume fails). The
+page shows "Expected back" in the visitor's own time zone with a countdown ("That's
+in about 2 h 15 min"), and once the time has passed it reloads itself every 15 to 30
+seconds, so people waiting on it land on the real site. Without script the time is
+shown in UTC. The dashboard shows "Resumes …" on the site's row.
+In the dashboard, **Pause** opens a sheet with the same choices (including
+**Resume automatically**) and a live preview, and a paused site's menu has
+**Change paused page**. The last choice is remembered for the next pause, except
+its back-at time.
+
+The page is self-contained (inline CSS, a few lines of optional inline script for
+the countdown, reloading and the Moved page's forwarding, no outside requests), follows
+the visitor's light or dark mode, and is sent with `Cache-Control: no-store`,
+`X-Robots-Tag: noindex`, and `Retry-After` on 503s. It is written to
+`/var/www/_proxdeploy-paused/<site>.html` and served by nginx through an internal
+`error_page`, never pasted into the nginx config, so nothing typed into a page can
+change nginx's configuration. All text is HTML-escaped. Worker nodes get the page
+rendered by the controller; an older node agent falls back to its standard page
+and the response says so.
+
+#### Upgrading older installs for timed pauses
+
+Installs whose sudoers rule lists only `systemctl start/stop/restart` need one more
+line so Pause can switch a unit off at boot. Run on the Pi (and on each worker node,
+with that node's user):
+
+```bash
+echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl enable *.service, /usr/bin/systemctl disable *.service" | sudo tee /etc/sudoers.d/proxdeploy-pause >/dev/null
+sudo chmod 440 /etc/sudoers.d/proxdeploy-pause && sudo visudo -c
+```
+
+Worker nodes also need node agent 1.2.0 or newer for the 403 page, the boot
+switch-off and tunnel-direct sites.
+
+### Sleep when idle
+
+**Off by default for every site.** Turn it on per site in the site's settings
+(**Sleep when idle**) or with the CLI:
+
+```bash
+proxdeploy idle mysite 7      # sleep after 7 days without visits (1, 3, 7, 14 or 30)
+proxdeploy idle mysite off
+```
+
+When nobody has opened the site for that long, ProxDeploy pauses it the normal way
+(the app is stopped and switched off at boot) and shows a **"Getting things ready
+for you"** page in the site's last chosen look. The next person to open it wakes it:
+the page asks ProxDeploy to start the site, shows "Starting up... 3 s" while it
+waits, then "Ready. Opening the site." and reloads into it. In testing, a small
+Flask app was back within 8 seconds.
+
+In the dashboard a sleeping site shows **Asleep** (indigo), not Paused (orange), and
+`proxdeploy status` lists it as `asleep`.
+
+**Sleep now.** To put an app to sleep straight away, without waiting, use **Sleep
+now** in the site's settings, **Sleep until visited** in its row menu, or
+`proxdeploy sleep <site>`. It works whether idle sleep is on or not; the next
+visitor wakes it the same way. Resume wakes it by hand.
+
+How it works:
+
+- **Only for sites with an app service.** A static site uses no memory, so
+  sleeping saves nothing.
+- **What counts as a visit.** An opted-in site gets a second nginx access log,
+  `/var/log/nginx/visits-<site>.log`, holding only a timestamp per request. The
+  map in `nginx/proxdeploy-visits.conf` (installed to `/etc/nginx/conf.d/`) leaves
+  out the ProxDeploy monitor, bots, crawlers, link previews, `curl`, `wget` and
+  uptime services. ProxDeploy only reads each log's size and change time. The logs
+  are rotated with nginx's own logs, and an empty, just-rotated log is ignored.
+- **The check** runs every 10 minutes inside the back-at timer thread. Worker
+  nodes report their logs' times through `/agent/visits` (agent 1.4.0).
+- **Waking.** `POST /api/public/wake` is the only public endpoint that changes
+  anything. Its body is just the site's hostname. It can only wake a site that idle
+  sleep put to sleep, at most once every 30 seconds, and it answers the same
+  `202` whatever it does. A paused-by-hand site can't be woken this way.
+- **Bots don't wake it.** Waking needs a browser running the page's script, so
+  crawlers keep seeing the 503 page (with `Retry-After`, which search engines treat
+  as temporary).
+- **The public address.** The page has to know where to call. That's `PUBLIC_URL`
+  in `.env` (e.g. `https://deploy.example.com/`); without it, ProxDeploy uses the
+  https address the dashboard was last opened at. If it knows neither, it won't
+  turn idle sleep on, and it never puts a site to sleep it couldn't wake.
+- **Resume or pause by hand** ends the sleep: Resume starts the idle clock again,
+  and choosing a page while asleep turns it into an ordinary pause.
+  Turning idle sleep off wakes a sleeping site.
+
+#### Upgrading older installs for idle sleep
+
+`setup.sh` installs the visits config. On an existing Pi (and each worker node):
+
+```bash
+sudo install -m 644 nginx/proxdeploy-visits.conf /etc/nginx/conf.d/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Worker nodes also need node agent 1.4.0.
+
+### Health monitor and alerts
+
+A background thread checks every site over HTTPS every 5 minutes, the way a
+visitor reaches it, so the whole chain is tested: DNS, Cloudflare, the tunnel,
+nginx and the app. Any answer below 500 counts as up; a paused site is expected
+to answer its page's status (503, or 404/410) and is never alerted on. Every 6 hours it also records:
+
+- **Visitor encryption:** the TLS 1.3 key exchange Cloudflare's edge
+  negotiates. `X25519MLKEM768` means post-quantum hybrid; anything else is
+  classical only. This needs OpenSSL 3.5 or newer on the machine (Debian 13
+  has it); with an older OpenSSL it shows as unknown rather than guessing.
+- **Certificate:** days until the certificate the edge serves expires.
+- **Tunnel:** whether this machine's `cloudflared` config sets
+  `post-quantum: true`, and which protocol it uses. Worker nodes don't report
+  this yet.
+
+The dashboard shows a **Health** tile with the totals, a red **Down** badge
+on any row that isn't answering, and the details in each site's sheet. Down
+sites and certificates under 14 days count toward **Needs attention**.
+
+**Alerts** are sent when a site fails two checks in a row, when it recovers,
+and when a certificate drops under 14 days. Only sites whose status is
+*online* alert; paused sites and failed deploys don't. When more than half
+the sites go down in one pass you get a single message, since that usually
+means the machine, its network or its tunnel is the problem. An alert that
+fails to send is retried on the next pass. Set one or both in `.env`:
+
+```
+NTFY_URL=https://ntfy.sh/<a-long-random-topic>   # push to your phone with the ntfy app
+ALERT_WEBHOOK_URL=<Discord or Slack incoming webhook URL>
+```
+
+then use **Send test alert** on the Health tile. With neither set, alerts are
+still written to `logs/_monitor.log`. Results survive restarts in
+`monitor_state.json`, so a restart doesn't re-send an alert. The monitor runs
+inside the dashboard process; set `MONITOR=0` to turn it off.
 
 ### Converting sites
 
@@ -312,6 +527,47 @@ and DNS records:
 - **Site → path extension** — `POST /api/convert/extension`. `blog.example.com`
   becomes `example.com/blog/`.
 - **Path extension → site** — `POST /api/convert/detach`. The reverse.
+
+### Cloudflare caching for static sites
+
+Static sites send `Cache-Control: public, max-age=0, s-maxage=600,
+stale-while-revalidate=60, stale-if-error=86400`. Browsers always check for a new
+copy, while Cloudflare's edge keeps one for 10 minutes, and keeps serving the last
+good copy for up to a day if your Pi is offline.
+
+Cloudflare doesn't cache HTML unless a rule tells it to, so ProxDeploy keeps one
+cache rule per zone (named `proxdeploy_static_cache`) that lists your static
+sites' hostnames and respects the header above. It syncs that rule every 10
+minutes and after deploys, and it leaves any other cache rules you have alone.
+After a deploy, update or nginx change it purges that site's hostname from the
+cache, so changes show up straight away.
+
+Apps (sites with a port), redirects and imported sites are never cached.
+
+- Needs the two extra token permissions listed under
+  [Requirements](#requirements). Until the token has them, the site sheet's
+  **Cloudflare cache** row says so and nothing else changes.
+- `proxdeploy cache` re-applies the rules now.
+- `CF_CACHE=0` in `.env` turns the feature off.
+
+### Importing older sites
+
+If the Pi already served sites before you installed ProxDeploy, **New → Import
+existing sites** (or `proxdeploy import`) lists every hostname nginx serves that
+ProxDeploy doesn't know about, including ones a cloudflared tunnel sends straight
+to a local port. Import one and it appears in the list with an **Imported** chip.
+
+Importing changes nothing on the server. ProxDeploy keeps the site's nginx files
+exactly as they are (and saves a copy in `adopted/`), so:
+
+- **Pause, resume, sleep and logs** work. Pausing takes the original config
+  down and puts it back, byte for byte, on resume.
+- **Update, extensions and converting** are off, because ProxDeploy didn't
+  write the config and won't rewrite it.
+- **Delete** only takes the site off the list. It never removes files, nginx
+  config or DNS.
+
+Set the site's systemd unit in its settings so Pause and Sleep can stop the app.
 
 ---
 
@@ -331,9 +587,24 @@ commented version.
 | `API_KEY` | no | Enables the CLI. Blank disables API-key auth entirely |
 | `GITHUB_TOKEN` | no | Deploy/update private repos. Redacted from logs |
 | `PUBLIC_STATUS` | no | Site keys allowed on the public status feed. Blank → endpoint 404s |
+| `CF_CACHE` | no | `0` turns off [Cloudflare caching](#cloudflare-caching-for-static-sites). Default on |
+| `NODES` | no | Other machines to deploy to, each running the [node agent](node-agent/README.md). See `.env.example` |
+| `PUBLIC_URL` | for idle sleep | The dashboard's public https address, which a sleeping site's page calls to wake it, e.g. `https://deploy.example.com/` |
 | `PORT` | no | Dashboard port. Default `2096` |
 | `BIND` | no | Dashboard bind address. Default `127.0.0.1` — leave it |
 | `LOCAL_LABEL` | no | What the dashboard calls this machine. Default `This Pi` |
+| `NTFY_URL` | no | ntfy topic URL for alerts, e.g. `https://ntfy.sh/<topic>` |
+| `NTFY_TOKEN` | no | Access token, if the ntfy topic is protected |
+| `ALERT_WEBHOOK_URL` | no | Discord or Slack incoming webhook for alerts |
+| `MONITOR` | no | `0` turns the health monitor off. Default on |
+| `MONITOR_INTERVAL` | no | Seconds between uptime checks. Default `300` |
+| `MONITOR_TLS_INTERVAL` | no | Seconds between encryption and certificate checks. Default `21600` |
+| `MONITOR_DOWN_AFTER` | no | Failed checks in a row before a down alert. Default `2` |
+| `MONITOR_CERT_WARN_DAYS` | no | Warn when a certificate has fewer days left. Default `14` |
+| `AUTH_IP_MAX_FAILURES` | no | Failed logins or API keys per IP before a lockout. Default `5` |
+| `AUTH_GLOBAL_MAX_FAILURES` | no | Failed attempts from everyone before login locks for new addresses. Default `100` |
+| `MONITOR_STARTUP_DELAY` | no | Seconds to wait after start before the first check. Default `60` |
+| `AUTH_WINDOW_SECONDS` | no | Window for both limits, and the lockout length. Default `900` |
 | `DOMAIN_<NAME>_TOKEN` | no | Cloudflare token for a domain in a *different* account, e.g. `DOMAIN_EXAMPLE_NET_TOKEN` |
 | `DOMAIN_<NAME>_TUNNEL` | with the above | A tunnel in that other account — a tunnel only routes zones in its own account |
 
@@ -363,7 +634,13 @@ session.
 | `POST` | `/api/update` | `{subdomain}` — git pull + reload |
 | `POST` | `/api/restart` | `{subdomain}` — nginx reload + optional systemd restart |
 | `POST` | `/api/delete` | `{subdomain}` |
-| `POST` | `/api/pause` · `/api/resume` | `{subdomain}` |
+| `POST` | `/api/pause` | `{subdomain, page?, title?, message?, eta?, link_url?, link_text?}`; on a paused site, changes its page |
+| `POST` | `/api/resume` | `{subdomain}` |
+| `GET` | `/api/pause/pages` | The page library with each page's status and default wording |
+| `POST` | `/api/sleep` | `{subdomain}`: put an app to sleep now; the next visitor wakes it |
+| `POST` | `/api/idle` | `{subdomain, days}`: sleep when idle after 1, 3, 7, 14 or 30 days; `0` turns it off |
+| `POST` | `/api/public/wake` | No login. Body: a sleeping site's hostname. Wakes it (see Sleep when idle) |
+| `POST` | `/api/pause/preview` | Same options as pause; returns `{status, html}` without pausing |
 | `POST` | `/api/edit` | `{subdomain, project?, service_name?}` |
 | `POST` | `/api/ext/add` · `/ext/update` · `/ext/remove` | `{subdomain, path, repo_url?, port?}` |
 | `POST` | `/api/redirect/add` · `/redirect/edit` | `{subdomain, target, preserve_path?, domain?}` |
@@ -382,6 +659,12 @@ session.
 ```
 proxdeploy/
 ├── app.py                  Flask backend — all deploy/update/delete/log logic
+├── monitor.py              Background uptime, encryption and certificate checks + alerts
+├── ratelimit.py            Brute-force limits for the login form and the API key
+├── pausepages.py           The paused-page library: validation and rendering
+├── cfcache.py              Cloudflare cache rules and purges for static sites
+├── nginx/proxdeploy-visits.conf  What counts as a visit for Sleep when idle (to /etc/nginx/conf.d/)
+├── pause_themes/           One Jinja file per paused-page theme, plus base.html
 ├── requirements.txt        Python dependencies (flask, bcrypt, requests)
 ├── proxdeploy.service      systemd unit (setup.sh writes one for your user)
 ├── proxdeploy-ingress      Root helper that adds a domain to the tunnel config
@@ -389,18 +672,22 @@ proxdeploy/
 ├── .env.example            Environment variable template — copy to .env
 ├── templates/
 │   ├── index.html          Dashboard UI
+│   ├── machine.html        Machine page (CPU, RAM, disk, tunnels), shared with nodes
 │   └── login.html          Login page
 ├── static/
 │   ├── ui.css              Shared styles (light + dark)
 │   └── ui.js               Shared UI helpers
 ├── cli/
 │   └── proxdeploy          Optional command-line client (runs on your laptop)
+├── node-agent/             Worker agent for extra Pis — see node-agent/README.md
 ├── docs/
 │   ├── SETUP.md            Full step-by-step installation guide
 │   └── SECURITY.md         Threat model and hardening notes
 ├── logs/                   Per-site log files      (created at runtime)
+├── adopted/                Original nginx files of imported sites (created at runtime)
 ├── services/               Reserved                (created at runtime)
-└── config.json             Service registry + password hash (created at runtime)
+├── config.json             Service registry + password hash (created at runtime)
+└── monitor_state.json      Last health results and sent alerts (created at runtime)
 ```
 
 `config.json` and `logs/` are **runtime state**, not source. Both are
@@ -529,6 +816,16 @@ internet. The headlines:
 - The dashboard sits behind the Cloudflare proxy; your IP is never exposed
 - Password is set by `setup.sh` (or `./setup.sh --password`), bcrypt-hashed, and stored in `config.json`
 - API keys are compared with `secrets.compare_digest` (constant-time)
+- Failed logins and wrong API keys are rate limited: 5 per client in 15
+  minutes (IPv6 counted per /64), then that client gets HTTP 429 until the
+  window clears. 100 failures from everyone together lock password login for
+  new addresses, which stops an attacker who rotates IPs without locking you
+  out: addresses that have logged in before, and the CLI on the machine
+  itself, are exempt. A correct API key is never limited. Attempts are
+  reserved before the password check, so parallel bursts count too, and at
+  most two bcrypt checks run at once. The visitor's IP comes from
+  `CF-Connecting-IP`, trusted only from loopback. Failures are logged to
+  `logs/_security.log`
 - The sudoers rule is scoped to the specific commands ProxDeploy needs
 - The public status endpoint is opt-in per site and 404s when unconfigured
 
@@ -538,6 +835,49 @@ dashboard password or the API key can run code on your machine. Treat both like
 root credentials.
 
 ## Changelog
+
+### December 2026
+- **Asleep is its own status.** Sleeping sites show an indigo **Asleep** badge, their
+  own list filter and count, and `asleep` in `proxdeploy status`, apart from paused ones.
+- **The node agent is released.** `node-agent/` holds the worker that lets one
+  ProxDeploy deploy to several Pis, with install steps in its README.
+- **Import existing sites.** Older sites nginx already serves can be listed,
+  paused and slept without ProxDeploy touching their config.
+- **Cloudflare caching for static sites**, with automatic purges after deploys.
+- **Sleep now** (`proxdeploy sleep`, a button in site settings) and a friendlier
+  wake page: "Getting things ready for you" with a live "Starting up" line.
+- **Sleep when idle.** Off by default. A site can sleep after 1 to 30 days
+  without real visits and wakes when the next person opens it. `proxdeploy idle`,
+  **Sleep when idle** in site settings, `nginx/proxdeploy-visits.conf`, agent 1.4.0.
+- **Same machine page for every Pi.** The controller's `/machine` page and each
+  node's page now share one template with the same CPU, RAM, disk and tunnel
+  details; the controller reads its tunnel connections from cloudflared's `/ready`
+  endpoint.
+- **Themes for paused pages.** Classic (the existing look) plus Terminal, Night
+  sky, Stand by, Countdown, Blueprint and Glitch. `--theme` in the CLI, **Look**
+  in the pause sheet with the live preview. Themes live in `pause_themes/`.
+- **Timed pauses, more pages, tunnel-direct sites.** `pause --until 2h` (or
+  "Resume automatically" in the sheet) resumes the site by itself; the page shows
+  a live countdown in the visitor's time zone and reloads itself when the site is
+  back. New pages: Updating, Sleeping, Private (403) and Moved (forwards after 10
+  seconds). Pausing now also switches the app off at boot, and a site whose tunnel
+  skips nginx gets its page served on the app's own port. `pause` on a paused site
+  without `--page` changes only what you pass. See
+  [Upgrading](#upgrading-older-installs-for-timed-pauses) for the sudoers line.
+- **Choose the paused page.** Five pages (paused, maintenance, coming soon,
+  404, 410) with your own headline, message, "expected back" note and link.
+  CLI `pause --page ...` and `pages`, a pause sheet with live preview in the
+  dashboard. Pages are served from files, so page text can never reach nginx's
+  config. Needs `/var/www/_proxdeploy-paused` (setup.sh creates it; on an
+  existing install run `sudo install -d -o $USER -m 755 /var/www/_proxdeploy-paused`).
+- **Health monitor.** Every site is checked over HTTPS every 5 minutes. The
+  dashboard gets a Health tile, a Down badge on failing rows, and per-site
+  details: uptime, whether visitors get post-quantum encryption, certificate
+  expiry and whether the tunnel enforces post-quantum. See
+  [Health monitor and alerts](#health-monitor-and-alerts).
+- **Alerts** for down, recovered and expiring certificates, to ntfy and/or a
+  Discord or Slack webhook. Off until you set `NTFY_URL` or `ALERT_WEBHOOK_URL`.
+- **Rate limiting** on the login form and the `X-API-Key` header.
 
 ### October 2026
 - **Setup from a bare Pi.** `setup.sh` now installs nginx and cloudflared,

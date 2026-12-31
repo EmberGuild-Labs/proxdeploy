@@ -1,0 +1,99 @@
+{#- Terminal: a shell session in a simple window. Dark only. -#}
+{% extends "base.html" %}
+{% block scheme %}dark{% endblock %}
+{% block css %}
+:root {
+  --bg: #0A0A0A; --fg: #D4D4D4; --bright: #F5F5F5; --mute: #9A9A9A; --line: #2A2A2A;
+  --acc: color-mix(in srgb, var(--accent) 65%, #FFFFFF);
+}
+body {
+  display: grid; place-items: center; padding: 48px 16px;
+  background: var(--bg); color: var(--fg);
+  font: 400 16px/24px var(--mono);
+}
+.win { width: 100%; max-width: 680px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #0F0F0F; }
+.bar {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border-bottom: 1px solid var(--line); background: #161616;
+  font: 400 12px/16px var(--mono); color: var(--mute);
+}
+.bar i { width: 8px; height: 8px; flex: none; border-radius: 9999px; background: #3A3A3A; }
+.bar span { flex: 1; min-width: 0; text-align: center; padding-right: 32px; overflow-wrap: anywhere; }
+main { padding: 24px 16px 32px; }
+.ln { margin: 0; overflow-wrap: anywhere; animation: show 1ms steps(1) both; animation-delay: calc(var(--i, 0) * 300ms); }
+.ln + .ln { margin-top: 0; }
+.gap { margin-top: 16px !important; }
+.ps { color: var(--acc); }
+.st { color: var(--acc); font-weight: 700; }
+.dim { color: var(--mute); }
+h1 {
+  margin: 0; color: var(--bright); font: 700 24px/32px var(--mono);
+  text-wrap: balance; overflow-wrap: anywhere;
+}
+.msg { text-wrap: pretty; max-width: 60ch; }
+.msg + .msg { margin-top: 8px; }
+.fwd:empty, .soon:empty { display: none; }
+time { font-variant-numeric: tabular-nums; }
+.cd { font-variant-numeric: tabular-nums; color: var(--bright); }
+.btn {
+  display: inline-block; margin-left: 8px; padding: 2px 4px; border-radius: 2px;
+  color: var(--acc); text-decoration: none; font: 700 16px/24px var(--mono);
+  transition: background-color 300ms var(--ease), color 300ms var(--ease);
+}
+.btn:hover { background: var(--acc); color: var(--bg); }
+.btn:focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
+.btn svg { width: 16px; height: 16px; vertical-align: -2px; }
+.cur {
+  display: inline-block; width: 8px; height: 16px; margin-left: 8px; vertical-align: -2px;
+  background: var(--acc); animation: blink 1060ms steps(1) infinite;
+}
+@media (max-width: 479px) { body { font-size: 14px; line-height: 20px; } h1 { font-size: 20px; line-height: 28px; } .btn { font-size: 14px; line-height: 20px; } }
+@media (min-width: 640px) { h1 { font-size: 30px; line-height: 36px; } main { padding: 24px 24px 40px; } }
+@keyframes show { from { opacity: 0; } to { opacity: 1; } }
+@keyframes blink { 50% { opacity: 0; } }
+{% endblock %}
+{% block body %}
+{% set n = namespace(i=0) %}
+<div class="win">
+  <div class="bar" aria-hidden="true"><i></i><i></i><i></i><span>{{ fqdn }}</span></div>
+  <main>
+    <p class="ln" style="--i:{{ n.i }}"><span class="ps">$</span> curl -I https://{{ fqdn }}</p>
+    {% set n.i = n.i + 1 %}
+    <p class="ln" style="--i:{{ n.i }}">HTTP/2 <span class="st">{{ status }}</span></p>
+{% if status == 503 %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln dim" style="--i:{{ n.i }}">retry-after: 3600</p>
+{% endif %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln gap" style="--i:{{ n.i }}"><span class="ps">$</span> cat notice.txt</p>
+    {% set n.i = n.i + 1 %}
+    <div class="ln" style="--i:{{ n.i }}"><h1>{{ title }}</h1></div>
+{% for p in paragraphs %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln msg{% if loop.first %} gap{% endif %}" style="--i:{{ n.i }}">{{ p }}</p>
+{% endfor %}
+{% if eta %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln dim gap" style="--i:{{ n.i }}"># expected back: {% if until %}<time id="until" datetime="{{ until }}">{{ eta }}</time>{% else %}{{ eta }}{% endif %}</p>
+{% endif %}
+{% if until %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln{% if not eta %} gap{% endif %}" style="--i:{{ n.i }}">back in <span class="cd">{% if left.d %}<span data-cd="d">{{ left.d }}</span>d {% endif %}<span data-cd="h">{{ left.h }}</span>:<span data-cd="m">{{ left.m }}</span>:<span data-cd="s">{{ left.s }}</span></span></p>
+    <p class="ln soon dim" id="soon" aria-live="polite" style="--i:{{ n.i }}"></p>
+{% elif wake %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln soon dim gap" id="soon" aria-live="polite" style="--i:{{ n.i }}">{{ soon_text }}</p>
+{% endif %}
+{% if forward %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln fwd gap" id="fwd" aria-live="polite" style="--i:{{ n.i }}">Taking you there in {{ forward }} seconds.</p>
+{% endif %}
+{% if link_url %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln gap" style="--i:{{ n.i }}"><span class="ps">$</span> open<a class="btn" href="{{ link_url }}" rel="noopener">[ {{ link_text }} {{ arrow }} ]</a></p>
+{% endif %}
+    {% set n.i = n.i + 1 %}
+    <p class="ln gap" style="--i:{{ n.i }}" aria-hidden="true"><span class="ps">$</span><span class="cur"></span></p>
+  </main>
+</div>
+{% endblock %}
