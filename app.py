@@ -761,6 +761,9 @@ def write_nginx_config(key, fqdn, web_root, port=None, extensions=None, track_vi
     server_name {fqdn};
 {visits}
     root {web_root};
+    # Hidden files such as .git are never served. .well-known is public by design.
+    location ~ /\\.(?!well-known/) {{ return 404; }}
+
     index index.html index.htm;
 
     # nginx listens on plain :80 behind the tunnel, so it builds directory
